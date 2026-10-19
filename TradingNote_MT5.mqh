@@ -1,0 +1,1051 @@
+﻿//+------------------------------------------------------------------+
+//| TradingNote journal (MT5 port of "TradingNote MT4 Journal v4").  |
+//| Tracks every open position (MFE/MAE, R milestones, SL/TP changes, |
+//| spread, context) and appends one TSV row per closed position.    |
+//| Same 85-column layout as the MT4 v4 journal, source = MT5.       |
+//+------------------------------------------------------------------+
+input group "TradingNote Journal 交易日誌"
+input bool            TN_Enable              = true;                                   // 啟用 TradingNote 交易紀錄
+input string          TN_JournalFileName     = "TradingNote_MT5_Journal_v4.tsv";       // 日誌檔名 (MQL5\Files)
+input string          TN_StateFileName       = "TradingNote_MT5_OpenState_v4.tsv";     // 持倉狀態檔名
+input string          TN_ExportedFileName    = "TradingNote_MT5_ExportedTickets_v4.txt"; // 已匯出單號檔名
+input int             TN_TimerSeconds        = 1;                                      // 掃描間隔 (秒)
+input long            TN_MagicFilter         = -1;                                     // 只記錄此 Magic (-1 = 全部手動及 EA 單)
+input ENUM_TIMEFRAMES TN_AnalysisTimeframe   = PERIOD_H1;                              // 盤勢分析週期
+input int             TN_FastEmaPeriod       = 20;
+input int             TN_SlowEmaPeriod       = 50;
+input int             TN_AdxPeriod           = 14;
+input double          TN_TrendAdxThreshold   = 20.0;
+input int             TN_AtrPeriod           = 14;
+input int             TN_AtrBaselineBars     = 40;
+
+struct TNTracker
+  {
+   long              ticket;
+   long              positionId;
+   string            symbol;
+   int               type;          // 0 = buy, 1 = sell
+   double            lots;
+   datetime          openTime;
+   double            openPrice;
+   double            initialStop;
+   double            takeProfit;
+   double            initialRiskPrice;
+   double            initialRiskMoney;
+   double            bestExitPrice;
+   double            worstExitPrice;
+   datetime          trackingStartedAt;
+   datetime          lastObservedAt;
+   datetime          mfeTime;
+   datetime          maeTime;
+   int               trackingDelaySeconds;
+   int               monitoringGapSeconds;
+   int               monitoredSeconds;
+   int               favorableSeconds;
+   int               adverseSeconds;
+   int               sampleCount;
+   int               first05RSeconds;
+   int               first10RSeconds;
+   int               first15RSeconds;
+   int               first20RSeconds;
+   int               first25RSeconds;
+   int               first30RSeconds;
+   int               firstMinus05RSeconds;
+   int               firstMinus10RSeconds;
+   double            lastStop;
+   double            lastTakeProfit;
+   int               stopChangeCount;
+   int               takeProfitChangeCount;
+   datetime          firstStopChangeTime;
+   datetime          breakEvenTime;
+   double            plannedRR;
+   double            maxLockedR;
+   double            maxRiskR;
+   double            maxGivebackR;
+   int               slTightenCount;
+   int               slWidenCount;
+   double            entryAtrPoints;
+   double            entryAdx;
+   double            entryEmaGapPoints;
+   double            entryPreviousDayPositionPct;
+   double            balanceAtEntry;
+   double            equityAtEntry;
+   double            freeMarginAtEntry;
+   double            riskPctEquity;
+   int               openTradesAtEntry;
+   int               sameSymbolTradesAtEntry;
+   double            entrySpreadPoints;
+   double            maxSpreadPoints;
+   string            regime;
+   string            volatility;
+   string            htfAlignment;
+   string            session;
+   double            brokerUtcOffset;
+   string            orderComment;
+   string            captureQuality;
+   int               ctxTries;      // >0 = entry context not complete yet, retries left (not saved)
+  };
+
+TNTracker tnTrackers[];
+long      tnExported[];
+uint      tnLastScanAt = 0;
+uint      tnLastStateSaveAt = 0;
+
+// indicator handles, cached per symbol (MT5 indicators are handle based)
+string tnHSym[];
+int    tnHFast[], tnHSlow[], tnHAdx[], tnHAtr[];
+
+// ---------- helpers ----------
+string TN_Clean(string value)
+  {
+   StringReplace(value, "\t", " ");
+   StringReplace(value, "\r", " ");
+   StringReplace(value, "\n", " ");
+   return value;
+  }
+
+string TN_Date(datetime value)
+  {
+   string text = TimeToString(value, TIME_DATE);
+   StringReplace(text, ".", "-");
+   return text;
+  }
+
+string TN_Time(datetime value) { return TimeToString(value, TIME_SECONDS); }
+
+string TN_DateTime(datetime value)
+  {
+   if(value <= 0)
+      return "";
+   return TN_Date(value) + " " + TN_Time(value);
+  }
+
+string TN_AppendQuality(string current, string token)
+  {
+   if(token == "")
+      return current;
+   if(current == "")
+      return token;
+   if(StringFind("+" + current + "+", "+" + token + "+") >= 0)
+      return current;
+   return current + "+" + token;
+  }
+
+string TN_Num(double value, int digits)
+  {
+   if(value == EMPTY_VALUE || !MathIsValidNumber(value))
+      return "";
+   return DoubleToString(value, digits);
+  }
+
+int TN_Digits(string symbol) { return (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS); }
+
+double TN_Point(string symbol)
+  {
+   double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
+   return point > 0 ? point : 0.00001;
+  }
+
+bool TN_IsCashIndexR(string symbol)
+  {
+   string u = symbol;
+   StringToUpper(u);
+   return u == "NAS100.R" || u == "US100.R" || u == "DJ30.R" || u == "US30.R";
+  }
+
+double TN_MoneyForDistance(string symbol, double lots, double priceDistance)
+  {
+   // These broker index symbols expose tick value at a scale that does not
+   // match realized account P/L. Use displayed index points and lots directly.
+   if(TN_IsCashIndexR(symbol))
+      return MathAbs(priceDistance) * lots;
+   double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);   // price units in MT5
+   double tickValue = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_VALUE);
+   if(tickSize <= 0)
+      tickSize = TN_Point(symbol);
+   if(tickSize <= 0 || tickValue <= 0 || lots <= 0)
+      return 0;
+   return MathAbs(priceDistance) / tickSize * tickValue * lots;
+  }
+
+double TN_SpreadPoints(string symbol)
+  {
+   double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
+   double point = TN_Point(symbol);
+   if(bid <= 0 || ask <= 0 || point <= 0)
+      return 0;
+   return MathMax(0, (ask - bid) / point);
+  }
+
+double TN_ExitQuote(string symbol, int type)
+  {
+   return type == 0 ? SymbolInfoDouble(symbol, SYMBOL_BID) : SymbolInfoDouble(symbol, SYMBOL_ASK);
+  }
+
+double TN_MfeR(TNTracker &t)
+  {
+   if(t.initialRiskPrice <= 0)
+      return EMPTY_VALUE;
+   double distance = t.type == 0 ? MathMax(0, t.bestExitPrice - t.openPrice) : MathMax(0, t.openPrice - t.bestExitPrice);
+   return distance / t.initialRiskPrice;
+  }
+
+double TN_MaeR(TNTracker &t)
+  {
+   if(t.initialRiskPrice <= 0)
+      return EMPTY_VALUE;
+   double distance = t.type == 0 ? MathMax(0, t.openPrice - t.worstExitPrice) : MathMax(0, t.worstExitPrice - t.openPrice);
+   return -distance / t.initialRiskPrice;
+  }
+
+double TN_StopLevelR(TNTracker &t, double stopPrice)
+  {
+   if(t.initialRiskPrice <= 0 || stopPrice <= 0)
+      return EMPTY_VALUE;
+   return t.type == 0 ? (stopPrice - t.openPrice) / t.initialRiskPrice : (t.openPrice - stopPrice) / t.initialRiskPrice;
+  }
+
+int TN_CountPositions(string symbolFilter)
+  {
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(PositionGetTicket(i) == 0)
+         continue;
+      if(symbolFilter != "" && PositionGetString(POSITION_SYMBOL) != symbolFilter)
+         continue;
+      count++;
+     }
+   return count;
+  }
+
+void TN_Milestone(int &field, double currentR, double targetR, datetime observedAt, datetime openTime)
+  {
+   if(field > 0 || currentR == EMPTY_VALUE || currentR < targetR)
+      return;
+   field = (int)MathMax(1, observedAt - openTime);
+  }
+
+// ---------- indicators (cached handles) ----------
+int TN_HandleIdx(string symbol)
+  {
+   for(int i = 0; i < ArraySize(tnHSym); i++)
+      if(tnHSym[i] == symbol)
+         return i;
+   int n = ArraySize(tnHSym);
+   ArrayResize(tnHSym, n + 1);
+   ArrayResize(tnHFast, n + 1);
+   ArrayResize(tnHSlow, n + 1);
+   ArrayResize(tnHAdx, n + 1);
+   ArrayResize(tnHAtr, n + 1);
+   tnHSym[n] = symbol;
+   tnHFast[n] = iMA(symbol, TN_AnalysisTimeframe, TN_FastEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   tnHSlow[n] = iMA(symbol, TN_AnalysisTimeframe, TN_SlowEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   tnHAdx[n] = iADX(symbol, TN_AnalysisTimeframe, TN_AdxPeriod);
+   tnHAtr[n] = iATR(symbol, TN_AnalysisTimeframe, TN_AtrPeriod);
+   return n;
+  }
+
+// one value of an indicator buffer at a series shift. Never waits: if the indicator is not ready yet
+// it returns EMPTY_VALUE and the context is filled in on a later scan (TN_FillContext), so trading is never delayed.
+double TN_Buf(int handle, int buffer, int shift)
+  {
+   if(handle == INVALID_HANDLE)
+      return EMPTY_VALUE;
+   double v[];
+   if(CopyBuffer(handle, buffer, shift, 1, v) == 1)
+      return v[0];
+   return EMPTY_VALUE;
+  }
+
+int TN_Shift(string symbol, datetime openTime)
+  {
+   int shift = iBarShift(symbol, TN_AnalysisTimeframe, openTime, false);
+   if(shift < 1)
+      shift = 1;
+   return shift;
+  }
+
+string TN_Regime(string symbol, datetime openTime)
+  {
+   int h = TN_HandleIdx(symbol), shift = TN_Shift(symbol, openTime);
+   double fast = TN_Buf(tnHFast[h], 0, shift), slow = TN_Buf(tnHSlow[h], 0, shift), adx = TN_Buf(tnHAdx[h], 0, shift);
+   if(fast == EMPTY_VALUE || slow == EMPTY_VALUE || adx == EMPTY_VALUE)
+      return "unknown";
+   if(adx < TN_TrendAdxThreshold)
+      return "range";
+   if(fast > slow)
+      return "trend_up";
+   if(fast < slow)
+      return "trend_down";
+   return "range";
+  }
+
+string TN_Volatility(string symbol, datetime openTime)
+  {
+   int h = TN_HandleIdx(symbol), shift = TN_Shift(symbol, openTime);
+   double currentAtr = TN_Buf(tnHAtr[h], 0, shift);
+   int bars = MathMax(10, TN_AtrBaselineBars);
+   double v[];
+   int got = CopyBuffer(tnHAtr[h], 0, shift, bars, v);
+   double total = 0;
+   int count = 0;
+   for(int i = 0; i < got; i++)
+      if(v[i] > 0 && v[i] != EMPTY_VALUE)
+        {
+         total += v[i];
+         count++;
+        }
+   if(currentAtr == EMPTY_VALUE || currentAtr <= 0 || count == 0)
+      return "unknown";
+   double ratio = currentAtr / (total / count);
+   if(ratio >= 1.25)
+      return "high_volatility";
+   if(ratio <= 0.75)
+      return "low_volatility";
+   return "normal_volatility";
+  }
+
+string TN_HtfAlignment(string symbol, int type, datetime openTime)
+  {
+   int h = TN_HandleIdx(symbol), shift = TN_Shift(symbol, openTime);
+   double fast = TN_Buf(tnHFast[h], 0, shift), slow = TN_Buf(tnHSlow[h], 0, shift);
+   if(fast == EMPTY_VALUE || slow == EMPTY_VALUE)
+      return "unknown";
+   bool aligned = (type == 0 && fast >= slow) || (type == 1 && fast <= slow);
+   return aligned ? "aligned" : "counter_trend";
+  }
+
+string TN_Session(datetime value)
+  {
+   MqlDateTime d;
+   TimeToStruct(value, d);
+   int hour = d.hour;
+   if(hour >= 0 && hour < 8)
+      return "Asia";
+   if(hour >= 8 && hour < 13)
+      return "London";
+   if(hour >= 13 && hour < 21)
+      return "New_York";
+   return "Off_Hours";
+  }
+
+double TN_BrokerUtcOffset() { return NormalizeDouble((double)(TimeCurrent() - TimeGMT()) / 3600.0, 1); }
+
+// ---------- trackers / checkpoints ----------
+int TN_Find(long ticket)
+  {
+   for(int i = 0; i < ArraySize(tnTrackers); i++)
+      if(tnTrackers[i].ticket == ticket)
+         return i;
+   return -1;
+  }
+
+bool TN_WasExported(long ticket)
+  {
+   for(int i = 0; i < ArraySize(tnExported); i++)
+      if(tnExported[i] == ticket)
+         return true;
+   return false;
+  }
+
+void TN_AddExported(long ticket)
+  {
+   if(TN_WasExported(ticket))
+      return;
+   int count = ArraySize(tnExported);
+   ArrayResize(tnExported, count + 1);
+   tnExported[count] = ticket;
+   int handle = FileOpen(TN_ExportedFileName, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(handle == INVALID_HANDLE)
+     {
+      Print("TradingNote: cannot write exported-ticket checkpoint. Error ", GetLastError());
+      return;
+     }
+   FileSeek(handle, 0, SEEK_END);
+   FileWriteString(handle, IntegerToString(ticket) + "\r\n");
+   FileClose(handle);
+  }
+
+void TN_LoadExported()
+  {
+   ArrayResize(tnExported, 0);
+   int handle = FileOpen(TN_ExportedFileName, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(handle == INVALID_HANDLE)
+      return;
+   while(!FileIsEnding(handle))
+     {
+      long ticket = StringToInteger(FileReadString(handle));
+      if(ticket <= 0 || TN_WasExported(ticket))
+         continue;
+      int count = ArraySize(tnExported);
+      ArrayResize(tnExported, count + 1);
+      tnExported[count] = ticket;
+     }
+   FileClose(handle);
+  }
+
+bool TN_PassesFilter()
+  {
+   long type = PositionGetInteger(POSITION_TYPE);
+   if(type != POSITION_TYPE_BUY && type != POSITION_TYPE_SELL)
+      return false;
+   if(TN_MagicFilter >= 0 && PositionGetInteger(POSITION_MAGIC) != TN_MagicFilter)
+      return false;
+   return true;
+  }
+
+// entry context (ATR, ADX, EMA gap, previous-day position, regime, volatility, HTF). Non-blocking:
+// whatever is not available yet stays empty / "unknown" and is retried on later scans (about 60 s).
+void TN_FillContext(TNTracker &t)
+  {
+   if(t.ctxTries <= 0)
+      return;
+   t.ctxTries--;
+   int h = TN_HandleIdx(t.symbol), shift = TN_Shift(t.symbol, t.openTime);
+   double atr = TN_Buf(tnHAtr[h], 0, shift);
+   t.entryAtrPoints = atr == EMPTY_VALUE ? EMPTY_VALUE : atr / TN_Point(t.symbol);
+   t.entryAdx = TN_Buf(tnHAdx[h], 0, shift);
+   double fast = TN_Buf(tnHFast[h], 0, shift), slow = TN_Buf(tnHSlow[h], 0, shift);
+   t.entryEmaGapPoints = (fast == EMPTY_VALUE || slow == EMPTY_VALUE) ? EMPTY_VALUE : (fast - slow) / TN_Point(t.symbol);
+   int dayShift = iBarShift(t.symbol, PERIOD_D1, t.openTime, false);
+   int prevDay = dayShift >= 0 ? dayShift + 1 : 1;
+   double pdh = iHigh(t.symbol, PERIOD_D1, prevDay), pdl = iLow(t.symbol, PERIOD_D1, prevDay);
+   t.entryPreviousDayPositionPct = pdh > pdl ? (t.openPrice - pdl) / (pdh - pdl) * 100.0 : EMPTY_VALUE;
+
+   t.regime = TN_Regime(t.symbol, t.openTime);
+   t.volatility = TN_Volatility(t.symbol, t.openTime);
+   t.htfAlignment = TN_HtfAlignment(t.symbol, t.type, t.openTime);
+   bool done = t.entryAtrPoints != EMPTY_VALUE && t.entryAdx != EMPTY_VALUE && t.entryEmaGapPoints != EMPTY_VALUE
+               && t.regime != "unknown" && t.volatility != "unknown" && t.htfAlignment != "unknown";
+   if(done)
+      t.ctxTries = 0;
+  }
+
+// the currently selected position starts being tracked
+void TN_AddSelected()
+  {
+   long ticket = (long)PositionGetInteger(POSITION_TICKET);
+   if(!TN_PassesFilter() || TN_Find(ticket) >= 0 || TN_WasExported(ticket))
+      return;
+
+   TNTracker t;
+   t.ticket = ticket;
+   t.positionId = PositionGetInteger(POSITION_IDENTIFIER);
+   t.symbol = PositionGetString(POSITION_SYMBOL);
+   t.type = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 0 : 1;
+   t.lots = PositionGetDouble(POSITION_VOLUME);
+   t.openTime = (datetime)PositionGetInteger(POSITION_TIME);
+   t.openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   t.initialStop = PositionGetDouble(POSITION_SL);
+   t.takeProfit = PositionGetDouble(POSITION_TP);
+   t.orderComment = TN_Clean(PositionGetString(POSITION_COMMENT));
+   t.initialRiskPrice = t.initialStop > 0 ? MathAbs(t.openPrice - t.initialStop) : 0;
+   t.initialRiskMoney = TN_MoneyForDistance(t.symbol, t.lots, t.initialRiskPrice);
+   double quote = TN_ExitQuote(t.symbol, t.type);
+   if(quote <= 0)
+      quote = t.openPrice;
+   t.bestExitPrice = quote;
+   t.worstExitPrice = quote;
+   t.trackingStartedAt = TimeCurrent();
+   t.lastObservedAt = t.trackingStartedAt;
+   t.mfeTime = t.trackingStartedAt;
+   t.maeTime = t.trackingStartedAt;
+   t.trackingDelaySeconds = (int)MathMax(0, t.trackingStartedAt - t.openTime);
+   t.monitoringGapSeconds = 0;
+   t.monitoredSeconds = 0;
+   t.favorableSeconds = 0;
+   t.adverseSeconds = 0;
+   t.sampleCount = 0;
+   t.first05RSeconds = 0;
+   t.first10RSeconds = 0;
+   t.first15RSeconds = 0;
+   t.first20RSeconds = 0;
+   t.first25RSeconds = 0;
+   t.first30RSeconds = 0;
+   t.firstMinus05RSeconds = 0;
+   t.firstMinus10RSeconds = 0;
+   t.lastStop = t.initialStop;
+   t.lastTakeProfit = t.takeProfit;
+   t.stopChangeCount = 0;
+   t.takeProfitChangeCount = 0;
+   t.firstStopChangeTime = 0;
+   t.breakEvenTime = 0;
+   t.plannedRR = t.initialRiskPrice > 0 && t.takeProfit > 0 ? MathAbs(t.takeProfit - t.openPrice) / t.initialRiskPrice : EMPTY_VALUE;
+   double initialStopR = TN_StopLevelR(t, t.initialStop);
+   t.maxLockedR = initialStopR == EMPTY_VALUE ? 0 : initialStopR;
+   t.maxRiskR = initialStopR == EMPTY_VALUE ? 0 : MathMax(0, -initialStopR);
+   t.maxGivebackR = 0;
+   t.slTightenCount = 0;
+   t.slWidenCount = 0;
+
+   t.ctxTries = 60;
+   TN_FillContext(t);
+
+   t.balanceAtEntry = AccountInfoDouble(ACCOUNT_BALANCE);
+   t.equityAtEntry = AccountInfoDouble(ACCOUNT_EQUITY);
+   t.freeMarginAtEntry = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   t.riskPctEquity = t.equityAtEntry > 0 && t.initialRiskMoney > 0 ? t.initialRiskMoney / t.equityAtEntry * 100.0 : EMPTY_VALUE;
+   t.entrySpreadPoints = TN_SpreadPoints(t.symbol);
+   t.maxSpreadPoints = t.entrySpreadPoints;
+   t.session = TN_Session(t.openTime);
+   t.brokerUtcOffset = TN_BrokerUtcOffset();
+   t.captureQuality = t.trackingDelaySeconds <= MathMax(5, TN_TimerSeconds * 2) ? "complete" : "attached_mid_trade";
+   t.openTradesAtEntry = TN_CountPositions("");
+   t.sameSymbolTradesAtEntry = TN_CountPositions(t.symbol);
+
+   int count = ArraySize(tnTrackers);
+   ArrayResize(tnTrackers, count + 1);
+   tnTrackers[count] = t;
+   Print("TradingNote: tracking ticket ", t.ticket, " ", t.symbol);
+  }
+
+// the matching position must be selected
+void TN_Update(int index)
+  {
+   datetime observedAt = TimeCurrent();
+   double point = TN_Point(tnTrackers[index].symbol);
+   double currentStop = PositionGetDouble(POSITION_SL);
+   double currentTakeProfit = PositionGetDouble(POSITION_TP);
+   if(tnTrackers[index].initialStop <= 0 && currentStop > 0)
+     {
+      tnTrackers[index].initialStop = currentStop;
+      tnTrackers[index].initialRiskPrice = MathAbs(tnTrackers[index].openPrice - tnTrackers[index].initialStop);
+      tnTrackers[index].initialRiskMoney = TN_MoneyForDistance(tnTrackers[index].symbol, tnTrackers[index].lots, tnTrackers[index].initialRiskPrice);
+      tnTrackers[index].plannedRR = tnTrackers[index].initialRiskPrice > 0 && currentTakeProfit > 0
+                                    ? MathAbs(currentTakeProfit - tnTrackers[index].openPrice) / tnTrackers[index].initialRiskPrice : EMPTY_VALUE;
+      tnTrackers[index].riskPctEquity = tnTrackers[index].equityAtEntry > 0 && tnTrackers[index].initialRiskMoney > 0
+                                        ? tnTrackers[index].initialRiskMoney / tnTrackers[index].equityAtEntry * 100.0 : EMPTY_VALUE;
+      double initialStopR = TN_StopLevelR(tnTrackers[index], currentStop);
+      tnTrackers[index].maxLockedR = initialStopR == EMPTY_VALUE ? 0 : initialStopR;
+      tnTrackers[index].maxRiskR = initialStopR == EMPTY_VALUE ? 0 : MathMax(0, -initialStopR);
+      tnTrackers[index].lastStop = currentStop;
+     }
+   else
+      if(MathAbs(currentStop - tnTrackers[index].lastStop) > point * 0.5)
+        {
+         double oldStopR = TN_StopLevelR(tnTrackers[index], tnTrackers[index].lastStop);
+         double newStopR = TN_StopLevelR(tnTrackers[index], currentStop);
+         tnTrackers[index].stopChangeCount++;
+         if(tnTrackers[index].firstStopChangeTime <= 0)
+            tnTrackers[index].firstStopChangeTime = observedAt;
+         if(currentStop <= 0)
+           {
+            tnTrackers[index].slWidenCount++;
+            tnTrackers[index].captureQuality = TN_AppendQuality(tnTrackers[index].captureQuality, "sl_removed");
+           }
+         else
+            if(newStopR != EMPTY_VALUE)
+              {
+               if(oldStopR == EMPTY_VALUE || newStopR > oldStopR)
+                  tnTrackers[index].slTightenCount++;
+               else
+                  if(newStopR < oldStopR)
+                     tnTrackers[index].slWidenCount++;
+               tnTrackers[index].maxLockedR = MathMax(tnTrackers[index].maxLockedR, newStopR);
+               tnTrackers[index].maxRiskR = MathMax(tnTrackers[index].maxRiskR, MathMax(0, -newStopR));
+              }
+         tnTrackers[index].lastStop = currentStop;
+        }
+   if(tnTrackers[index].takeProfit <= 0 && currentTakeProfit > 0)
+     {
+      tnTrackers[index].takeProfit = currentTakeProfit;
+      tnTrackers[index].lastTakeProfit = currentTakeProfit;
+      if(tnTrackers[index].initialRiskPrice > 0)
+         tnTrackers[index].plannedRR = MathAbs(currentTakeProfit - tnTrackers[index].openPrice) / tnTrackers[index].initialRiskPrice;
+     }
+   else
+      if(MathAbs(currentTakeProfit - tnTrackers[index].lastTakeProfit) > point * 0.5)
+        {
+         tnTrackers[index].takeProfitChangeCount++;
+         tnTrackers[index].lastTakeProfit = currentTakeProfit;
+        }
+   if(tnTrackers[index].breakEvenTime <= 0 && currentStop > 0)
+     {
+      bool atBreakEven = (tnTrackers[index].type == 0 && currentStop >= tnTrackers[index].openPrice)
+                         || (tnTrackers[index].type == 1 && currentStop <= tnTrackers[index].openPrice);
+      if(atBreakEven)
+         tnTrackers[index].breakEvenTime = observedAt;
+     }
+   double quote = TN_ExitQuote(tnTrackers[index].symbol, tnTrackers[index].type);
+   if(quote <= 0)
+      return;
+   int elapsed = (int)MathMax(0, observedAt - tnTrackers[index].lastObservedAt);
+   if(elapsed > 0)
+     {
+      int allowedGap = MathMax(5, TN_TimerSeconds * 3);
+      if(elapsed <= allowedGap)
+        {
+         tnTrackers[index].monitoredSeconds += elapsed;
+         bool favorableNow = (tnTrackers[index].type == 0 && quote >= tnTrackers[index].openPrice)
+                             || (tnTrackers[index].type == 1 && quote <= tnTrackers[index].openPrice);
+         if(favorableNow)
+            tnTrackers[index].favorableSeconds += elapsed;
+         else
+            tnTrackers[index].adverseSeconds += elapsed;
+        }
+      else
+        {
+         tnTrackers[index].monitoringGapSeconds += elapsed;
+         tnTrackers[index].captureQuality = TN_AppendQuality(tnTrackers[index].captureQuality, "monitoring_gap");
+        }
+     }
+   tnTrackers[index].lastObservedAt = observedAt;
+   tnTrackers[index].sampleCount++;
+   if(tnTrackers[index].type == 0)
+     {
+      if(quote > tnTrackers[index].bestExitPrice)
+        {
+         tnTrackers[index].bestExitPrice = quote;
+         tnTrackers[index].mfeTime = observedAt;
+        }
+      if(quote < tnTrackers[index].worstExitPrice)
+        {
+         tnTrackers[index].worstExitPrice = quote;
+         tnTrackers[index].maeTime = observedAt;
+        }
+     }
+   else
+     {
+      if(quote < tnTrackers[index].bestExitPrice)
+        {
+         tnTrackers[index].bestExitPrice = quote;
+         tnTrackers[index].mfeTime = observedAt;
+        }
+      if(quote > tnTrackers[index].worstExitPrice)
+        {
+         tnTrackers[index].worstExitPrice = quote;
+         tnTrackers[index].maeTime = observedAt;
+        }
+     }
+   double mfeR = TN_MfeR(tnTrackers[index]);
+   double maeR = TN_MaeR(tnTrackers[index]);
+   if(tnTrackers[index].initialRiskPrice > 0 && mfeR != EMPTY_VALUE)
+     {
+      double posR = tnTrackers[index].type == 0
+                    ? (quote - tnTrackers[index].openPrice) / tnTrackers[index].initialRiskPrice
+                    : (tnTrackers[index].openPrice - quote) / tnTrackers[index].initialRiskPrice;
+      tnTrackers[index].maxGivebackR = MathMax(tnTrackers[index].maxGivebackR, MathMax(0, mfeR - posR));
+     }
+   datetime ot = tnTrackers[index].openTime;
+   TN_Milestone(tnTrackers[index].first05RSeconds, mfeR, 0.5, observedAt, ot);
+   TN_Milestone(tnTrackers[index].first10RSeconds, mfeR, 1.0, observedAt, ot);
+   TN_Milestone(tnTrackers[index].first15RSeconds, mfeR, 1.5, observedAt, ot);
+   TN_Milestone(tnTrackers[index].first20RSeconds, mfeR, 2.0, observedAt, ot);
+   TN_Milestone(tnTrackers[index].first25RSeconds, mfeR, 2.5, observedAt, ot);
+   TN_Milestone(tnTrackers[index].first30RSeconds, mfeR, 3.0, observedAt, ot);
+   if(tnTrackers[index].firstMinus05RSeconds <= 0 && maeR != EMPTY_VALUE && maeR <= -0.5)
+      tnTrackers[index].firstMinus05RSeconds = (int)MathMax(1, observedAt - ot);
+   if(tnTrackers[index].firstMinus10RSeconds <= 0 && maeR != EMPTY_VALUE && maeR <= -1.0)
+      tnTrackers[index].firstMinus10RSeconds = (int)MathMax(1, observedAt - ot);
+   tnTrackers[index].maxSpreadPoints = MathMax(tnTrackers[index].maxSpreadPoints, TN_SpreadPoints(tnTrackers[index].symbol));
+  }
+
+string TN_ExitReason(TNTracker &t, double closePrice, double exitSpreadPoints, double finalStop, double finalTakeProfit)
+  {
+   double point = TN_Point(t.symbol);
+   double tolerance = MathMax(5.0 * point, 3.0 * exitSpreadPoints * point);
+   double slDistance = finalStop > 0 ? MathAbs(closePrice - finalStop) : 1.0e100;
+   double tpDistance = finalTakeProfit > 0 ? MathAbs(closePrice - finalTakeProfit) : 1.0e100;
+   if(slDistance <= tolerance && slDistance <= tpDistance)
+      return "stop_loss";
+   if(tpDistance <= tolerance)
+      return "take_profit";
+   return "manual_or_ea_close";
+  }
+
+bool TN_AppendJournal(string line)
+  {
+   int handle = FileOpen(TN_JournalFileName, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(handle == INVALID_HANDLE)
+     {
+      Print("TradingNote: cannot open journal. Error ", GetLastError());
+      return false;
+     }
+   if(FileSize(handle) == 0)
+     {
+      string header = "record_version\tsource\taccount\tticket\tmagic\tdate\ttime\tclose_time\tsymbol\tdirection\tlots\tentry\tstop_loss\ttake_profit\texit_price\tinitial_risk_points\tinitial_risk_money\tgross_profit\tcommission\tswap\tnet_profit\tgross_r\tnet_r\tmfe_price\tmfe_r\tmae_price\tmae_r\texit_efficiency_pct\tentry_spread_points\texit_spread_points\tmax_spread_points\tspread_cost_estimate\texit_reason\texit_slippage_points\tregime\tvolatility\thtf_alignment\tsession\tbroker_utc_offset\tcomment\tcapture_quality\ttracking_started_at\ttracking_delay_seconds\tmonitored_seconds\tmonitoring_gap_seconds\tmonitoring_coverage_pct\tsample_count\tholding_seconds\tmfe_time\tmfe_seconds\tmae_time\tmae_seconds\tfirst_0_5r_seconds\tfirst_1r_seconds\tfirst_1_5r_seconds\tfirst_2r_seconds\tfirst_2_5r_seconds\tfirst_3r_seconds\tfirst_minus_0_5r_seconds\tfirst_minus_1r_seconds\tfinal_stop_loss\tfinal_take_profit\tstop_change_count\tfirst_stop_change_time\tbreakeven_time\ttake_profit_change_count\tfavorable_seconds\tadverse_seconds\tfavorable_time_pct\tplanned_rr\tmax_locked_r\tmax_risk_r\tmax_giveback_r\tsl_tighten_count\tsl_widen_count\tentry_atr_points\tentry_adx\tentry_ema_gap_points\tentry_previous_day_position_pct\tbalance_at_entry\tequity_at_entry\tfree_margin_at_entry\trisk_pct_equity\topen_trades_at_entry\tsame_symbol_trades_at_entry";
+      FileWriteString(handle, header + "\r\n");
+     }
+   FileSeek(handle, 0, SEEK_END);
+   FileWriteString(handle, line + "\r\n");
+   FileFlush(handle);
+   FileClose(handle);
+   return true;
+  }
+
+// totals of the closed position from its deals. false = no exit deal in history yet
+bool TN_ClosedDeals(long positionId, datetime &closeTime, double &closePrice, double &lots, double &gross,
+                    double &commission, double &swap, long &magic)
+  {
+   if(!HistorySelectByPosition(positionId))
+      return false;
+   closeTime = 0;
+   double outVol = 0, outPxVol = 0;
+   lots = 0;
+   gross = 0;
+   commission = 0;
+   swap = 0;
+   magic = 0;
+   bool haveOut = false;
+   int n = HistoryDealsTotal();
+   for(int i = 0; i < n; i++)
+     {
+      ulong d = HistoryDealGetTicket(i);
+      if(d == 0)
+         continue;
+      long entry = HistoryDealGetInteger(d, DEAL_ENTRY);
+      double vol = HistoryDealGetDouble(d, DEAL_VOLUME);
+      gross += HistoryDealGetDouble(d, DEAL_PROFIT);
+      commission += HistoryDealGetDouble(d, DEAL_COMMISSION) + HistoryDealGetDouble(d, DEAL_FEE);
+      swap += HistoryDealGetDouble(d, DEAL_SWAP);
+      if(entry == DEAL_ENTRY_IN)
+        {
+         lots += vol;
+         magic = HistoryDealGetInteger(d, DEAL_MAGIC);
+        }
+      else
+         if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY || entry == DEAL_ENTRY_INOUT)
+           {
+            haveOut = true;
+            outVol += vol;
+            outPxVol += vol * HistoryDealGetDouble(d, DEAL_PRICE);
+            datetime dt = (datetime)HistoryDealGetInteger(d, DEAL_TIME);
+            if(dt > closeTime)
+               closeTime = dt;
+           }
+     }
+   if(!haveOut || outVol <= 0)
+      return false;
+   closePrice = outPxVol / outVol;
+   return true;
+  }
+
+bool TN_ExportClosed(int index)
+  {
+   long ticket = tnTrackers[index].ticket;
+   if(TN_WasExported(ticket))
+      return true;
+   datetime closeTime;
+   double closePrice, lots, grossProfit, commission, swap;
+   long magic;
+   if(!TN_ClosedDeals(tnTrackers[index].positionId, closeTime, closePrice, lots, grossProfit, commission, swap, magic))
+      return false;
+
+   TNTracker t = tnTrackers[index];
+   int dg = TN_Digits(t.symbol);
+   double netProfit = grossProfit + commission + swap;
+   double exitSpreadPoints = TN_SpreadPoints(t.symbol);
+   double finalStop = t.lastStop;              // last SL/TP seen while the position was open
+   double finalTakeProfit = t.lastTakeProfit;
+   string reason = TN_ExitReason(t, closePrice, exitSpreadPoints, finalStop, finalTakeProfit);
+
+   double favorableDistance = t.type == 0 ? MathMax(0, t.bestExitPrice - t.openPrice) : MathMax(0, t.openPrice - t.bestExitPrice);
+   double adverseDistance = t.type == 0 ? MathMax(0, t.openPrice - t.worstExitPrice) : MathMax(0, t.worstExitPrice - t.openPrice);
+   double mfeMoney = TN_MoneyForDistance(t.symbol, t.lots, favorableDistance);
+   double maeMoney = TN_MoneyForDistance(t.symbol, t.lots, adverseDistance);
+   double grossR = t.initialRiskMoney > 0 ? grossProfit / t.initialRiskMoney : EMPTY_VALUE;
+   double netR = t.initialRiskMoney > 0 ? netProfit / t.initialRiskMoney : EMPTY_VALUE;
+   double mfeR = t.initialRiskMoney > 0 ? mfeMoney / t.initialRiskMoney : EMPTY_VALUE;
+   double maeR = t.initialRiskMoney > 0 ? -maeMoney / t.initialRiskMoney : EMPTY_VALUE;
+   double efficiency = mfeR != EMPTY_VALUE && mfeR > 0 && netR != EMPTY_VALUE ? netR / mfeR * 100.0 : EMPTY_VALUE;
+   double spreadCost = TN_MoneyForDistance(t.symbol, t.lots, t.entrySpreadPoints * TN_Point(t.symbol));
+   double target = reason == "stop_loss" ? finalStop : reason == "take_profit" ? finalTakeProfit : 0;
+   double exitSlippage = target > 0 ? (closePrice - target) * (t.type == 0 ? 1.0 : -1.0) / TN_Point(t.symbol) : EMPTY_VALUE;
+   int holdingSeconds = (int)MathMax(0, closeTime - t.openTime);
+   int mfeSeconds = t.mfeTime > 0 ? (int)MathMax(0, t.mfeTime - t.openTime) : 0;
+   int maeSeconds = t.maeTime > 0 ? (int)MathMax(0, t.maeTime - t.openTime) : 0;
+   double coverage = holdingSeconds > 0 ? MathMin(100.0, (double)t.monitoredSeconds / holdingSeconds * 100.0) : EMPTY_VALUE;
+   double favorablePct = t.monitoredSeconds > 0 ? (double)t.favorableSeconds / t.monitoredSeconds * 100.0 : EMPTY_VALUE;
+   string quality = t.captureQuality;
+   if(t.initialStop <= 0 || t.initialRiskMoney <= 0)
+      quality = quality == "" || quality == "complete" ? "missing_initial_sl" : quality + "+missing_initial_sl";
+
+   string v[];
+   ArrayResize(v, 85);
+   v[0] = "4";
+   v[1] = "TradingNote MT5 EA";
+   v[2] = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
+   v[3] = IntegerToString(ticket);
+   v[4] = IntegerToString(magic);
+   v[5] = TN_Date(t.openTime);
+   v[6] = TN_Time(t.openTime);
+   v[7] = TN_Date(closeTime) + " " + TN_Time(closeTime);
+   v[8] = t.symbol;
+   v[9] = t.type == 0 ? "Long" : "Short";
+   v[10] = TN_Num(lots > 0 ? lots : t.lots, 2);
+   v[11] = TN_Num(t.openPrice, dg);
+   v[12] = t.initialStop > 0 ? TN_Num(t.initialStop, dg) : "";
+   v[13] = t.takeProfit > 0 ? TN_Num(t.takeProfit, dg) : "";
+   v[14] = TN_Num(closePrice, dg);
+   v[15] = t.initialRiskPrice > 0 ? TN_Num(TN_IsCashIndexR(t.symbol) ? t.initialRiskPrice : t.initialRiskPrice / TN_Point(t.symbol), 1) : "";
+   v[16] = t.initialRiskMoney > 0 ? TN_Num(t.initialRiskMoney, 2) : "";
+   v[17] = TN_Num(grossProfit, 2);
+   v[18] = TN_Num(commission, 2);
+   v[19] = TN_Num(swap, 2);
+   v[20] = TN_Num(netProfit, 2);
+   v[21] = TN_Num(grossR, 4);
+   v[22] = TN_Num(netR, 4);
+   v[23] = TN_Num(t.bestExitPrice, dg);
+   v[24] = TN_Num(mfeR, 4);
+   v[25] = TN_Num(t.worstExitPrice, dg);
+   v[26] = TN_Num(maeR, 4);
+   v[27] = TN_Num(efficiency, 2);
+   v[28] = TN_Num(t.entrySpreadPoints, 1);
+   v[29] = TN_Num(exitSpreadPoints, 1);
+   v[30] = TN_Num(t.maxSpreadPoints, 1);
+   v[31] = TN_Num(spreadCost, 2);
+   v[32] = reason;
+   v[33] = TN_Num(exitSlippage, 1);
+   v[34] = t.regime;
+   v[35] = t.volatility;
+   v[36] = t.htfAlignment;
+   v[37] = t.session;
+   v[38] = TN_Num(t.brokerUtcOffset, 1);
+   v[39] = TN_Clean(t.orderComment);
+   v[40] = quality;
+   v[41] = TN_DateTime(t.trackingStartedAt);
+   v[42] = IntegerToString(t.trackingDelaySeconds);
+   v[43] = IntegerToString(t.monitoredSeconds);
+   v[44] = IntegerToString(t.monitoringGapSeconds);
+   v[45] = TN_Num(coverage, 2);
+   v[46] = IntegerToString(t.sampleCount);
+   v[47] = IntegerToString(holdingSeconds);
+   v[48] = TN_DateTime(t.mfeTime);
+   v[49] = IntegerToString(mfeSeconds);
+   v[50] = TN_DateTime(t.maeTime);
+   v[51] = IntegerToString(maeSeconds);
+   v[52] = t.first05RSeconds > 0 ? IntegerToString(t.first05RSeconds) : "";
+   v[53] = t.first10RSeconds > 0 ? IntegerToString(t.first10RSeconds) : "";
+   v[54] = t.first15RSeconds > 0 ? IntegerToString(t.first15RSeconds) : "";
+   v[55] = t.first20RSeconds > 0 ? IntegerToString(t.first20RSeconds) : "";
+   v[56] = t.first25RSeconds > 0 ? IntegerToString(t.first25RSeconds) : "";
+   v[57] = t.first30RSeconds > 0 ? IntegerToString(t.first30RSeconds) : "";
+   v[58] = t.firstMinus05RSeconds > 0 ? IntegerToString(t.firstMinus05RSeconds) : "";
+   v[59] = t.firstMinus10RSeconds > 0 ? IntegerToString(t.firstMinus10RSeconds) : "";
+   v[60] = finalStop > 0 ? TN_Num(finalStop, dg) : "";
+   v[61] = finalTakeProfit > 0 ? TN_Num(finalTakeProfit, dg) : "";
+   v[62] = IntegerToString(t.stopChangeCount);
+   v[63] = TN_DateTime(t.firstStopChangeTime);
+   v[64] = TN_DateTime(t.breakEvenTime);
+   v[65] = IntegerToString(t.takeProfitChangeCount);
+   v[66] = IntegerToString(t.favorableSeconds);
+   v[67] = IntegerToString(t.adverseSeconds);
+   v[68] = TN_Num(favorablePct, 2);
+   v[69] = TN_Num(t.plannedRR, 4);
+   v[70] = TN_Num(t.maxLockedR, 4);
+   v[71] = TN_Num(t.maxRiskR, 4);
+   v[72] = TN_Num(t.maxGivebackR, 4);
+   v[73] = IntegerToString(t.slTightenCount);
+   v[74] = IntegerToString(t.slWidenCount);
+   v[75] = TN_Num(t.entryAtrPoints, 2);
+   v[76] = TN_Num(t.entryAdx, 2);
+   v[77] = TN_Num(t.entryEmaGapPoints, 2);
+   v[78] = TN_Num(t.entryPreviousDayPositionPct, 2);
+   v[79] = TN_Num(t.balanceAtEntry, 2);
+   v[80] = TN_Num(t.equityAtEntry, 2);
+   v[81] = TN_Num(t.freeMarginAtEntry, 2);
+   v[82] = TN_Num(t.riskPctEquity, 4);
+   v[83] = IntegerToString(t.openTradesAtEntry);
+   v[84] = IntegerToString(t.sameSymbolTradesAtEntry);
+
+   string line = v[0];
+   for(int i = 1; i < ArraySize(v); i++)
+      line += "\t" + v[i];
+   if(!TN_AppendJournal(line))
+      return false;
+   TN_AddExported(ticket);
+   Print("TradingNote: exported closed ticket ", ticket, " to ", TN_JournalFileName);
+   return true;
+  }
+
+void TN_Remove(int index)
+  {
+   int count = ArraySize(tnTrackers);
+   for(int i = index; i < count - 1; i++)
+      tnTrackers[i] = tnTrackers[i + 1];
+   ArrayResize(tnTrackers, count - 1);
+  }
+
+void TN_SaveState()
+  {
+   int handle = FileOpen(TN_StateFileName, FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, '\t');
+   if(handle == INVALID_HANDLE)
+     {
+      Print("TradingNote: cannot save open-state file. Error ", GetLastError());
+      return;
+     }
+   FileWrite(handle, "ticket", "position_id", "symbol", "type", "lots", "open_time", "open_price", "initial_stop", "take_profit", "risk_price", "risk_money", "best_exit", "worst_exit", "tracking_started", "last_observed", "mfe_time", "mae_time", "tracking_delay", "monitoring_gap", "monitored_seconds", "favorable_seconds", "adverse_seconds", "sample_count", "first_05r", "first_10r", "first_15r", "first_20r", "first_25r", "first_30r", "first_minus_05r", "first_minus_10r", "last_stop", "last_take_profit", "stop_change_count", "take_profit_change_count", "first_stop_change_time", "breakeven_time", "entry_spread", "max_spread", "regime", "volatility", "htf", "session", "utc_offset", "comment", "quality", "planned_rr", "max_locked_r", "max_risk_r", "max_giveback_r", "sl_tighten_count", "sl_widen_count", "entry_atr_points", "entry_adx", "entry_ema_gap_points", "entry_previous_day_position_pct", "balance_at_entry", "equity_at_entry", "free_margin_at_entry", "risk_pct_equity", "open_trades_at_entry", "same_symbol_trades_at_entry");
+   for(int i = 0; i < ArraySize(tnTrackers); i++)
+     {
+      TNTracker t = tnTrackers[i];
+      FileWrite(handle, t.ticket, t.positionId, t.symbol, t.type, t.lots, (long)t.openTime, t.openPrice, t.initialStop, t.takeProfit, t.initialRiskPrice, t.initialRiskMoney, t.bestExitPrice, t.worstExitPrice,
+                (long)t.trackingStartedAt, (long)t.lastObservedAt, (long)t.mfeTime, (long)t.maeTime, t.trackingDelaySeconds, t.monitoringGapSeconds, t.monitoredSeconds, t.favorableSeconds, t.adverseSeconds, t.sampleCount,
+                t.first05RSeconds, t.first10RSeconds, t.first15RSeconds, t.first20RSeconds, t.first25RSeconds, t.first30RSeconds, t.firstMinus05RSeconds, t.firstMinus10RSeconds, t.lastStop, t.lastTakeProfit,
+                t.stopChangeCount, t.takeProfitChangeCount, (long)t.firstStopChangeTime, (long)t.breakEvenTime, t.entrySpreadPoints, t.maxSpreadPoints, t.regime, t.volatility, t.htfAlignment, t.session,
+                t.brokerUtcOffset, TN_Clean(t.orderComment), t.captureQuality, t.plannedRR, t.maxLockedR, t.maxRiskR, t.maxGivebackR, t.slTightenCount, t.slWidenCount, t.entryAtrPoints, t.entryAdx,
+                t.entryEmaGapPoints, t.entryPreviousDayPositionPct, t.balanceAtEntry, t.equityAtEntry, t.freeMarginAtEntry, t.riskPctEquity, t.openTradesAtEntry, t.sameSymbolTradesAtEntry);
+     }
+   FileClose(handle);
+  }
+
+void TN_LoadState()
+  {
+   ArrayResize(tnTrackers, 0);
+   int handle = FileOpen(TN_StateFileName, FILE_READ | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, '\t');
+   if(handle == INVALID_HANDLE)
+      return;
+   if(!FileIsEnding(handle))
+      for(int c = 0; c < 62; c++)
+         FileReadString(handle);
+   while(!FileIsEnding(handle))
+     {
+      TNTracker t;
+      string ticketText = FileReadString(handle);
+      if(ticketText == "")
+         break;
+      t.ticket = StringToInteger(ticketText);
+      t.positionId = StringToInteger(FileReadString(handle));
+      t.symbol = FileReadString(handle);
+      t.type = (int)StringToInteger(FileReadString(handle));
+      t.lots = StringToDouble(FileReadString(handle));
+      t.openTime = (datetime)StringToInteger(FileReadString(handle));
+      t.openPrice = StringToDouble(FileReadString(handle));
+      t.initialStop = StringToDouble(FileReadString(handle));
+      t.takeProfit = StringToDouble(FileReadString(handle));
+      t.initialRiskPrice = StringToDouble(FileReadString(handle));
+      t.initialRiskMoney = StringToDouble(FileReadString(handle));
+      t.bestExitPrice = StringToDouble(FileReadString(handle));
+      t.worstExitPrice = StringToDouble(FileReadString(handle));
+      t.trackingStartedAt = (datetime)StringToInteger(FileReadString(handle));
+      t.lastObservedAt = (datetime)StringToInteger(FileReadString(handle));
+      t.mfeTime = (datetime)StringToInteger(FileReadString(handle));
+      t.maeTime = (datetime)StringToInteger(FileReadString(handle));
+      t.trackingDelaySeconds = (int)StringToInteger(FileReadString(handle));
+      t.monitoringGapSeconds = (int)StringToInteger(FileReadString(handle));
+      t.monitoredSeconds = (int)StringToInteger(FileReadString(handle));
+      t.favorableSeconds = (int)StringToInteger(FileReadString(handle));
+      t.adverseSeconds = (int)StringToInteger(FileReadString(handle));
+      t.sampleCount = (int)StringToInteger(FileReadString(handle));
+      t.first05RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.first10RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.first15RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.first20RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.first25RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.first30RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.firstMinus05RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.firstMinus10RSeconds = (int)StringToInteger(FileReadString(handle));
+      t.lastStop = StringToDouble(FileReadString(handle));
+      t.lastTakeProfit = StringToDouble(FileReadString(handle));
+      t.stopChangeCount = (int)StringToInteger(FileReadString(handle));
+      t.takeProfitChangeCount = (int)StringToInteger(FileReadString(handle));
+      t.firstStopChangeTime = (datetime)StringToInteger(FileReadString(handle));
+      t.breakEvenTime = (datetime)StringToInteger(FileReadString(handle));
+      t.entrySpreadPoints = StringToDouble(FileReadString(handle));
+      t.maxSpreadPoints = StringToDouble(FileReadString(handle));
+      t.regime = FileReadString(handle);
+      t.volatility = FileReadString(handle);
+      t.htfAlignment = FileReadString(handle);
+      t.session = FileReadString(handle);
+      t.brokerUtcOffset = StringToDouble(FileReadString(handle));
+      t.orderComment = FileReadString(handle);
+      t.captureQuality = FileReadString(handle);
+      t.plannedRR = StringToDouble(FileReadString(handle));
+      t.maxLockedR = StringToDouble(FileReadString(handle));
+      t.maxRiskR = StringToDouble(FileReadString(handle));
+      t.maxGivebackR = StringToDouble(FileReadString(handle));
+      t.slTightenCount = (int)StringToInteger(FileReadString(handle));
+      t.slWidenCount = (int)StringToInteger(FileReadString(handle));
+      t.entryAtrPoints = StringToDouble(FileReadString(handle));
+      t.entryAdx = StringToDouble(FileReadString(handle));
+      t.entryEmaGapPoints = StringToDouble(FileReadString(handle));
+      t.entryPreviousDayPositionPct = StringToDouble(FileReadString(handle));
+      t.balanceAtEntry = StringToDouble(FileReadString(handle));
+      t.equityAtEntry = StringToDouble(FileReadString(handle));
+      t.freeMarginAtEntry = StringToDouble(FileReadString(handle));
+      t.riskPctEquity = StringToDouble(FileReadString(handle));
+      t.openTradesAtEntry = (int)StringToInteger(FileReadString(handle));
+      t.sameSymbolTradesAtEntry = (int)StringToInteger(FileReadString(handle));
+      int restartGap = t.lastObservedAt > 0 ? (int)MathMax(0, TimeCurrent() - t.lastObservedAt) : 0;
+      if(restartGap > MathMax(5, TN_TimerSeconds * 3))
+        {
+         t.monitoringGapSeconds += restartGap;
+         t.captureQuality = TN_AppendQuality(t.captureQuality, "resumed_after_restart");
+        }
+      t.lastObservedAt = TimeCurrent();
+      t.ctxTries = 0;
+      if(t.ticket <= 0 || TN_WasExported(t.ticket))
+         continue;
+      int count = ArraySize(tnTrackers);
+      ArrayResize(tnTrackers, count + 1);
+      tnTrackers[count] = t;
+     }
+   FileClose(handle);
+  }
+
+// ---------- main loop ----------
+void TN_Scan()
+  {
+   uint now = GetTickCount();
+   if(now - tnLastScanAt < 300)
+      return;
+   tnLastScanAt = now;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(PositionGetTicket(i) == 0 || !TN_PassesFilter())
+         continue;
+      long ticket = (long)PositionGetInteger(POSITION_TICKET);
+      int index = TN_Find(ticket);
+      if(index < 0)
+        {
+         TN_AddSelected();
+         index = TN_Find(ticket);
+        }
+      if(index >= 0)
+        {
+         TN_Update(index);
+         if(tnTrackers[index].ctxTries > 0)
+            TN_FillContext(tnTrackers[index]);
+        }
+     }
+
+   for(int i = ArraySize(tnTrackers) - 1; i >= 0; i--)
+     {
+      if(PositionSelectByTicket((ulong)tnTrackers[i].ticket))
+         continue;                                      // still open
+      if(TN_ExportClosed(i))
+         TN_Remove(i);
+     }
+   if(now - tnLastStateSaveAt >= 5000)
+     {
+      TN_SaveState();
+      tnLastStateSaveAt = now;
+     }
+  }
+
+void TN_Init()
+  {
+   TN_LoadExported();
+   TN_LoadState();
+   TN_HandleIdx(_Symbol);                              // create the chart symbol's indicators early
+   EventSetTimer(MathMax(1, TN_TimerSeconds));
+   TN_Scan();
+   Print("TradingNote MT5 journal started. Files: MQL5\\Files\\", TN_JournalFileName);
+  }
+
+void TN_Deinit()
+  {
+   EventKillTimer();
+   TN_SaveState();
+   for(int i = 0; i < ArraySize(tnHSym); i++)
+     {
+      IndicatorRelease(tnHFast[i]);
+      IndicatorRelease(tnHSlow[i]);
+      IndicatorRelease(tnHAdx[i]);
+      IndicatorRelease(tnHAtr[i]);
+     }
+   ArrayResize(tnHSym, 0);
+  }
+//+------------------------------------------------------------------+
