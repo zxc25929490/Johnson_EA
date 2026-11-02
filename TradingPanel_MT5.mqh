@@ -336,13 +336,23 @@ void PlanEnsure()
                           i==0 ? g_planSeedBot[i]-tick : g_planSeedTop[i]+tick,!g_planMode);
       else
         {
-         double entry=i==0 ? quote.ask : quote.bid;
+         double entry=i==0 ? quote.ask+dist/2.0 : quote.bid-dist/2.0;
          PlanApplyDefault(i,entry,entry+(i==0 ? -dist : dist),!g_planMode);
         }
      }   int active=g_planBuy ? 0 : 1;
    g_planEntry=g_planEntries[active];
    g_planSL=g_planStops[active];
    g_planRisk=InpRiskMoney;
+  }
+
+void PlanResetDefaults()
+  {
+   ArrayInitialize(g_planEntries,0); ArrayInitialize(g_planStops,0);
+   ArrayInitialize(g_planTP,0); ArrayInitialize(g_planTPCustom,false);
+   ArrayInitialize(g_planTouched,false); ArrayInitialize(g_planGroup,false);
+   g_planBuy=true; g_planSelected=1;
+   g_planEntry=0; g_planSL=0; g_planRisk=InpRiskMoney;
+   g_planLeftDown=false; g_planMouseObject="";
   }
 
 void PlanClear()
@@ -557,6 +567,7 @@ bool PlanKey(int key,bool repeat)
 
 void PlanCancel()
   {
+   PlanEntryClose();
    PlanMouseRelease();
    g_planMode=false;
    if(g_planMouseOwned)

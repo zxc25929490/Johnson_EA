@@ -8,7 +8,7 @@ using System;
 public static class DaySizeProbe {
  public static bool InpBacktestMode=false;
  public static string g_dayState="HIGH";
- public static double InpLowLotsPct=25,InpMidLotsPct=50,Step=0.01,Min=0.01;
+ public static double InpLowLotsPct=50,InpMidLotsPct=100,Step=0.01,Min=0.01;
  const string _Symbol="TEST";
  const int SYMBOL_VOLUME_STEP=0,SYMBOL_VOLUME_MIN=1;
  static double SymbolInfoDouble(string s,int f){return f==0?Step:Min;}
@@ -27,7 +27,7 @@ foreach($step in @(0.01,0.1,0.3,1,2.5)) {
    foreach($base in @(0.1,1,3,4,7,12,50,100)) {
     [double]$lots=0; [string]$why=''
     $ok=[DaySizeProbe]::DayScaleLots($base,$whole,[ref]$lots,[ref]$why)
-    $pct=if($state -eq 'LOW'){25}elseif($state -eq 'MID'){50}else{100}
+    $pct=if($state -eq 'LOW'){50}else{100}
     if($pct -eq 100) {
      if(!$ok -or $lots -ne $base){throw 'HIGH/unknown behavior changed'}
     } else {

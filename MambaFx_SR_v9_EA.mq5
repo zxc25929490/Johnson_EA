@@ -5,7 +5,7 @@
 //| No automatic entries. Use on a 5-minute US30 / NAS100 chart.     |
 //+------------------------------------------------------------------+
 #property copyright   "MambaFx S/R v9 (MT5 port)"
-#property version     "9.29"
+#property version     "9.33"
 #property description "At the freeze time (default 06:25 Los Angeles) it looks back 24h, builds candidate zones from 15m (2-bar) and 5m (3-bar) swings,"
 #property description "scores them with a logistic model and draws the best 2 above / 2 below price. Manual keys B/S/E/C and Day State / Day Risk panel."
 #include <Trade\Trade.mqh>
@@ -34,8 +34,8 @@ input bool InpBacktestMode = false; // ON：停用 P 與交易日記，使用下
 input double InpBacktestLots = 1.0; // 回測模式每筆固定手數（須符合券商手數間距）
 
 input group "Day Size 日狀態下單比例（HIGH = 100%）"
-input double InpLowLotsPct = 25.0; // LOW 手數為一般 HIGH 的幾 %（0 < % <= 100）
-input double InpMidLotsPct = 50.0; // MID 手數為一般 HIGH 的幾 %（0 < % <= 100）
+input double InpLowLotsPct = 50.0; // LOW 手數為一般 HIGH 的幾 %（0 < % <= 100）
+input double InpMidLotsPct = 100.0; // MID 手數為一般 HIGH 的幾 %（0 < % <= 100）
 
 input group "Version 版本 (US30 / NAS100)"
 input ENUM_DAY_PROFILE InpDayProfile = DAYP_AUTO; // ★ 選擇版本：US30 或 NAS100
@@ -656,7 +656,7 @@ void Compute(bool prov, datetime nowT)
          Push(picked, bz);
          if(r==1)
            {
-            int planSide=sd0==0 ? 1 : 0;
+            int planSide=sd0; // BUY uses upper box; SELL uses lower box.
             g_planSeedTop[planSide]=kT[bz];
             g_planSeedBot[planSide]=kB[bz];
            }
@@ -727,6 +727,7 @@ void ResetAll()
 #include "PlanState_MT5.mqh"
 #include "PositionDrag_MT5.mqh"
 #include "DragRouter_MT5.mqh"
+#include "PlanEntryInput_MT5.mqh"
 #include "TickSpeedOverlay_MT5.mqh"
 
 int OnInit()
@@ -1433,6 +1434,12 @@ void OnTick()
       SyncLines();
    if(InpSpeedShow)
       UpdateSpeed();
+   RefreshChartDrawings();
+  }
+
+// Rebuild chart objects without running orders, exits or journal scans.
+void RefreshChartDrawings()
+  {
    datetime cur = iTime(_Symbol, _Period, 0);
    if(cur == g_lastBarTime)
       return;
@@ -1482,7 +1489,7 @@ void OnTick()
    PlanRefresh();
    ExtendList(g_all);
    ExtendList(g_prov);
-   Comment("Mamba v9.28 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
+   Comment("Mamba v9.33 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
    ChartRedraw();
   }
 //+------------------------------------------------------------------+
@@ -1787,9 +1794,21 @@ int KeyFromScan(int sc)
       case 0x11: return 'W';
       case 0x2D: return 'X';
       case 0x02: return '1';
+      case 0x13: return 'R';
       case 0x19: return 'P';
       case 0x03: return '2';
       case 0x04: return '3';
+      case 0x05: return '4';
+      case 0x06: return '5';
+      case 0x07: return '6';
+      case 0x08: return '7';
+      case 0x09: return '8';
+      case 0x0A: return '9';
+      case 0x0B: return '0';
+      case 0x34: return 190; // decimal point while the IME is active
+      case 0x1C: return 13;
+      case 0x01: return 27;
+      case 0x0E: return 8;
       case 0x48: return 38;   // arrow up
       case 0x50: return 40;   // arrow down
       case 0x4B: return 37;   // arrow left
@@ -1956,6 +1975,32 @@ void SwitchChart(int dir)
    EventChartCustom(target, EV_ACTIVATE, 0, 0, "");
   }
 
+// R clears all graphical objects on this chart, including user drawings,
+// then rebuilds EA objects and the preview. Broker positions are never changed.
+void ResetChartView()
+  {
+   bool reopen=g_planMode && !InpBacktestMode;
+   PlanCancel();
+   LiveDragCancel();
+   ObjectsDeleteAll(0,-1,-1);
+   ArrayResize(g_all,0); ArrayResize(g_prov,0);
+   ArrayResize(g_lvN,0); ArrayResize(g_lvV,0); ArrayResize(g_lvP,0);
+   g_doneDay=-1; g_lastProc=-1; g_lastBarTime=0; g_lastProcT=0; g_live=false;
+   PlanResetDefaults();
+   g_dragOwner=0; g_dragButtonHeld=false; g_liveLeftDown=false;
+   g_selKind=1;
+   DayConfirmReset();
+   g_guardMsgUntil=0;
+   SpeedOverlayInit();
+   RefreshChartDrawings();
+   if(reopen) PlanOpen();
+   ShowRR();
+   if(InpDragLines) SyncLines();
+   if(InpLocalShow && InpDayShow) LocalDraw();
+   MarkActive();
+   GuardMessage("已清空繪圖並重設規劃",clrSpringGreen);
+   ChartRedraw();
+  }
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
   {
    if(id == CHARTEVENT_CUSTOM + EV_ACTIVATE)
@@ -1965,9 +2010,11 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
      }
    if(id == CHARTEVENT_CUSTOM + EV_DEACTIVATE)
      {
+      if(g_planEntryEditing) PlanEntryClose();
       ActiveBanner(false);
       return;
      }
+   if(PlanEntryEvent(id,lparam,dparam,sparam)) return;
    if(id==CHARTEVENT_CLICK || id==CHARTEVENT_OBJECT_CLICK) MarkActive();
    if(id==CHARTEVENT_CHART_CHANGE && g_planMode) { PlanRefresh(); return; }
    if(DragMouseEvent(id,lparam,dparam,sparam)) return;
@@ -1998,6 +2045,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
      { ManualBreakeven(); return; }
    if(key == 'C')
      { ManualCloseAll(); return; }
+   if(key=='R') { if(!isRepeat) ResetChartView(); return; }
    if(PlanKey(key,isRepeat)) return;
    if(InpDragLines && key == '1')
       g_selKind = (g_selKind == 1 ? 2 : 1);   // toggle SL <-> TP
