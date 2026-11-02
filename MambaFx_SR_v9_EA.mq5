@@ -5,7 +5,7 @@
 //| No automatic entries. Use on a 5-minute US30 / NAS100 chart.     |
 //+------------------------------------------------------------------+
 #property copyright   "MambaFx S/R v9 (MT5 port)"
-#property version     "9.00"
+#property version     "9.29"
 #property description "At the freeze time (default 06:25 Los Angeles) it looks back 24h, builds candidate zones from 15m (2-bar) and 5m (3-bar) swings,"
 #property description "scores them with a logistic model and draws the best 2 above / 2 below price. Manual keys B/S/E/C and Day State / Day Risk panel."
 #include <Trade\Trade.mqh>
@@ -24,6 +24,18 @@ enum ENUM_DAY_PROFILE
    DAYP_US30  = 1,   // US30 版 (已驗證的凍結規則)
    DAYP_NAS   = 2    // NAS100 版 (SHADOW / UNVALIDATED)
   };
+
+input group "Risk 資金風險"
+input double InpRiskMoney = 300.0; // 每筆資金風險金額（帳戶幣別，USD 帳戶即美元）
+input bool   InpFixedRisk = true;  // B/S 使用上述風險金額，自動計算整數手數
+
+input group "Backtest 回測模式"
+input bool InpBacktestMode = false; // ON：停用 P 與交易日記，使用下方固定手數（不套用 LOW/MID 比例）
+input double InpBacktestLots = 1.0; // 回測模式每筆固定手數（須符合券商手數間距）
+
+input group "Day Size 日狀態下單比例（HIGH = 100%）"
+input double InpLowLotsPct = 25.0; // LOW 手數為一般 HIGH 的幾 %（0 < % <= 100）
+input double InpMidLotsPct = 50.0; // MID 手數為一般 HIGH 的幾 %（0 < % <= 100）
 
 input group "Version 版本 (US30 / NAS100)"
 input ENUM_DAY_PROFILE InpDayProfile = DAYP_AUTO; // ★ 選擇版本：US30 或 NAS100
@@ -51,6 +63,7 @@ input long   InpMagic   = 90909;         // Magic number (手動單用 Magic+1)
 input group "Day State 日狀態 / Day Risk"
 input bool   InpDayShow = true;          // 顯示 DAY / DAY RISK 面板
 input int    InpDayLb   = 110;           // 往回抓幾個日曆天來湊 60 個交易日
+input bool   InpLocalShow = true;        // 顯示 LOCAL (Local Activity, 美東 09:30-10:00)
 
 input group "Tick Speed 逐筆速度"
 input bool   InpSpeedShow  = true;   // 顯示 Tick pts/s 標籤
@@ -125,6 +138,7 @@ datetime T15[]; double O15[], H15[], L15[], C15[];
 
 // candidate store
 double   cTop[], cBot[];
+double   g_planSeedTop[2], g_planSeedBot[2]; // primary lower support / upper resistance
 datetime cT[];
 int      cKind[], cSec[];
 
@@ -618,6 +632,7 @@ void Compute(bool prov, datetime nowT)
       score[z] = 1.0 / (1.0 + MathExp(-s));
      }
 
+   ArrayInitialize(g_planSeedTop,0); ArrayInitialize(g_planSeedBot,0);
    // pick the best nAbove boxes above price and the best nBelow boxes below price (within the distance limit)
    int picked[];
    for(int sd0 = 0; sd0 < 2; sd0++)
@@ -639,6 +654,12 @@ void Compute(bool prov, datetime nowT)
          if(bz < 0)
             continue;
          Push(picked, bz);
+         if(r==1)
+           {
+            int planSide=sd0==0 ? 1 : 0;
+            g_planSeedTop[planSide]=kT[bz];
+            g_planSeedBot[planSide]=kB[bz];
+           }
          color col = r == 1 ? InpCol1 : r == 2 ? InpCol2 : InpCol3;
          int tr = r == 1 ? InpTr1 : r == 2 ? InpTr2 : InpTr3;
          string txt = (sd0 == 0 ? "上#" : "下#") + IntegerToString(r) + " " + DoubleToString(MathRound(bs * 100), 0) + "% "
@@ -701,8 +722,18 @@ void ResetAll()
   }
 
 //+------------------------------------------------------------------+
+#include "TradingPanel_MT5.mqh"
+#include "DaySizing_MT5.mqh"
+#include "PlanState_MT5.mqh"
+#include "PositionDrag_MT5.mqh"
+#include "DragRouter_MT5.mqh"
+#include "TickSpeedOverlay_MT5.mqh"
+
 int OnInit()
   {
+   if(!MathIsValidNumber(InpLowLotsPct) || InpLowLotsPct<=0 || InpLowLotsPct>100 ||
+      !MathIsValidNumber(InpMidLotsPct) || InpMidLotsPct<=0 || InpMidLotsPct>100)
+     { Print("LOW / MID 手數比例必須大於 0 且不超過 100"); return INIT_PARAMETERS_INCORRECT; }
    g_isNas = StringFind(_Symbol, "NAS") >= 0 || StringFind(_Symbol, "USTEC") >= 0 || StringFind(_Symbol, "NDX") >= 0 || StringFind(_Symbol, "100") >= 0;
    g_minPts = InpMinPts > 0 ? InpMinPts : (g_isNas ? 4.0 : 6.0);
    g_maxPts = InpMaxPts > 0 ? InpMaxPts : (g_isNas ? 12.0 : 14.0);
@@ -716,21 +747,33 @@ int OnInit()
    g_trade.SetTypeFillingBySymbol(_Symbol);
    ResetAll();
    DayLoadResearch(DayIsNas());
-   if(TN_Enable)
+   LocalLoadResearch(DayIsNas());
+   if(TN_Enable && !InpBacktestMode)
       TN_Init();
-   if(InpChartSwitch && !MQLInfoInteger(MQL_TESTER))
+   if((InpChartSwitch || InpFixedRisk || InpDragLines) && !MQLInfoInteger(MQL_TESTER))
      {
       g_kbCtrlWas = (bool)ChartGetInteger(0, CHART_KEYBOARD_CONTROL);
       ChartSetInteger(0, CHART_KEYBOARD_CONTROL, false);
      }
+   SpeedOverlayInit();
+   LiveDragInit();
+   bool reopenPlan=false;
+   PlanStateRestore(reopenPlan);
+   if(!InpBacktestMode && InpFixedRisk && reopenPlan) PlanOpen(); else PlanRefresh();
+   ShowRR();
    return INIT_SUCCEEDED;
   }
 
 void OnDeinit(const int reason)
   {
-   if(InpChartSwitch && !MQLInfoInteger(MQL_TESTER))
+   LocalDeinit();
+   PlanStateSave(reason);
+   PlanCancel();
+   LiveDragDeinit();
+   SpeedOverlayDeinit();
+   if((InpChartSwitch || InpFixedRisk || InpDragLines) && !MQLInfoInteger(MQL_TESTER))
       ChartSetInteger(0, CHART_KEYBOARD_CONTROL, g_kbCtrlWas);
-   if(TN_Enable)
+   if(TN_Enable && !InpBacktestMode)
       TN_Deinit();
    if(!MQLInfoInteger(MQL_TESTER))
       ObjectsDeleteAll(0, PFX);
@@ -738,8 +781,8 @@ void OnDeinit(const int reason)
   }
 
 // ---------- draggable SL / TP lines ----------
-// Each open position of this EA gets a dashed SL line (red) and TP line (green). Drag a line (double-click it to select first)
-// and the position is modified once the line has stopped at the same price for two consecutive ticks.
+// Each open position gets solid SL (red) / TP (green) lines.
+// PositionDrag_MT5 handles direct mouse preview; only mouse release submits a broker modification.
 int g_selKind = 1;   // 1 = SL line selected, 2 = TP line selected
 string g_lvN[];
 double g_lvV[];   // last price synced with the position
@@ -767,6 +810,8 @@ void LvDrop(const string n)
 
 void SyncLevel(const string name, ulong ticket, bool isBuy, bool isSL, double posSL, double posTP, color col)
   {
+   if(g_liveDragging && name==g_liveDragName)
+     { ObjectSetDouble(0,name,OBJPROP_PRICE,g_liveDragPreview); return; }
    double posPx = isSL ? posSL : posTP;
    if(posPx <= 0)
      {
@@ -780,12 +825,12 @@ void SyncLevel(const string name, ulong ticket, bool isBuy, bool isSL, double po
       ObjectDelete(0, name);
       ObjectCreate(0, name, OBJ_HLINE, 0, 0, posPx);
       ObjectSetInteger(0, name, OBJPROP_COLOR, col);
-      ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_DASH);
-      ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
-      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, true);
+      ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_SOLID);
+      ObjectSetInteger(0, name, OBJPROP_WIDTH, 2);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
       ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
-      ObjectSetString(0, name, OBJPROP_TOOLTIP, (isSL ? "SL #" : "TP #") + (string)ticket + " - 按 1 切換 SL/TP, W/X 或 ↑/↓ 移動");
+      ObjectSetString(0, name, OBJPROP_TOOLTIP, (isSL ? "SL #" : "TP #") + (string)ticket );
       int n = ArraySize(g_lvN);
       ArrayResize(g_lvN, n + 1);
       ArrayResize(g_lvV, n + 1);
@@ -795,43 +840,13 @@ void SyncLevel(const string name, ulong ticket, bool isBuy, bool isSL, double po
       g_lvP[n] = 0;
       return;
      }
-   ObjectSetInteger(0, name, OBJPROP_WIDTH, (isSL == (g_selKind == 1)) ? 3 : 1);
-   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   if(tick <= 0)
-      tick = _Point;
-   double eps = tick / 2.0;
-   double lp = ObjectGetDouble(0, name, OBJPROP_PRICE);
-   if(MathAbs(lp - g_lvV[i]) > eps)
-     {
-      // line was dragged: wait until it rests at the same price for two ticks
-      if(MathAbs(lp - g_lvP[i]) > eps)
-        {
-         g_lvP[i] = lp;
-         return;
-        }
-      lp = NormalizeDouble(MathRound(lp / tick) * tick, _Digits);
-      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-      bool valid = isSL ? (isBuy ? lp < bid : lp > ask) : (isBuy ? lp > ask : lp < bid);
-      CTrade t;
-      bool ok = valid && t.PositionModify(ticket, isSL ? lp : posSL, isSL ? posTP : lp);
-      if(ok)
-        {
-         g_lvV[i] = lp;
-         ObjectSetDouble(0, name, OBJPROP_PRICE, lp);
-        }
-      else
-         ObjectSetDouble(0, name, OBJPROP_PRICE, posPx);   // invalid / rejected -> snap back
-      g_lvP[i] = 0;
-     }
-   else if(MathAbs(posPx - g_lvV[i]) > eps)
-     {
-      ObjectSetDouble(0, name, OBJPROP_PRICE, posPx);    // position changed elsewhere (breakeven, etc.)
-      g_lvV[i] = posPx;
-     }
-   else
-      g_lvP[i] = 0;
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, (isSL == (g_selKind == 1)) ? 3 : 2);
+   // The direct-drag handler is the only path that submits mouse modifications.
+   // Synchronization reflects broker state and never interprets a preview as a second trade request.
+   ObjectSetDouble(0,name,OBJPROP_PRICE,posPx);
+   g_lvV[i]=posPx;
+   g_lvP[i]=0;
   }
-
 // risk:reward label at the entry price of the newest position, updated every tick
 void ShowRR()
   {
@@ -850,8 +865,7 @@ void ShowRR()
      }
    if(best == 0 || !PositionSelectByTicket(best))
      {
-      ObjectDelete(0, nm + "0");
-      ObjectDelete(0, nm + "1");
+      if(ObjectFind(0,nm+"card")>=0 || ObjectFind(0,nm+"0")>=0) ObjectsDeleteAll(0, nm);
       return;
      }
    bool isBuy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
@@ -860,35 +874,20 @@ void ShowRR()
    double cur = isBuy ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double pl = (isBuy ? cur - en : en - cur);
    double money = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-   double risk = sl > 0 ? MathAbs(en - sl) : 0, reward = tp > 0 ? MathAbs(tp - en) : 0;
-   string l1 = (isBuy ? "多 " : "空 ") + DoubleToString(en, _Digits);
-   l1 += sl > 0 ? "   風險 " + DoubleToString(risk, 1) : "   未設SL";
-   l1 += tp > 0 ? "   報酬 " + DoubleToString(reward, 1) : "   未設TP";
-   if(risk > 0 && reward > 0)
-      l1 += "   盈虧比 1:" + DoubleToString(reward / risk, 2);
-   string l2 = "浮動 " + (pl >= 0 ? "+" : "") + DoubleToString(pl, 1);
-   if(risk > 0)
-      l2 += " (" + (pl >= 0 ? "+" : "") + DoubleToString(pl / risk, 2) + "R)";
-   l2 += "    " + (money >= 0 ? "+" : "") + DoubleToString(money, 2);
-   color c1 = clrWhite, c2 = money >= 0 ? C'0,230,150' : C'255,90,90';
-   for(int i = 0; i < 2; i++)
-     {
-      string n2 = nm + (string)i;
-      if(ObjectFind(0, n2) < 0)
-        {
-         ObjectCreate(0, n2, OBJ_LABEL, 0, 0, 0);
-         ObjectSetInteger(0, n2, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
-         ObjectSetInteger(0, n2, OBJPROP_ANCHOR, ANCHOR_RIGHT_UPPER);
-         ObjectSetInteger(0, n2, OBJPROP_XDISTANCE, 80);
-         ObjectSetInteger(0, n2, OBJPROP_YDISTANCE, 28 + i * 30);
-         ObjectSetString(0, n2, OBJPROP_FONT, "Microsoft YaHei UI Bold");
-         ObjectSetInteger(0, n2, OBJPROP_FONTSIZE, 14);
-         ObjectSetInteger(0, n2, OBJPROP_SELECTABLE, false);
-         ObjectSetInteger(0, n2, OBJPROP_HIDDEN, true);
-        }
-      ObjectSetString(0, n2, OBJPROP_TEXT, i == 0 ? l1 : l2);
-      ObjectSetInteger(0, n2, OBJPROP_COLOR, i == 0 ? c1 : c2);
-     }
+   double initial=InitialRisk(en,sl);
+   double volume=PositionGetDouble(POSITION_VOLUME);
+   double stopMoney=0, targetMoney=0;
+   bool hasStop=sl>0 && OrderCalcProfit(isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL,_Symbol,volume,en,sl,stopMoney);
+   bool hasTarget=tp>0 && OrderCalcProfit(isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL,_Symbol,volume,en,tp,targetMoney);
+   string currency=AccountInfoString(ACCOUNT_CURRENCY);
+   string p=nm;
+   Card(p+"card",390,24,370,82,true);
+   color pnlColor=money>=0 ? C'52,211,153' : C'255,100,115';
+   string r=initial>0 ? StringFormat("%+.2fR",pl/initial) : "R --";
+   CardText(p+"0",(isBuy ? "BUY " : "SELL ")+(money>=0 ? "+" : "")+DoubleToString(money,2)+" "+currency+"  "+r,378,30,19,pnlColor,true);
+   string rr=hasStop && hasTarget && stopMoney<0 && targetMoney>0 ? "RR 1:"+DoubleToString(targetMoney/(-stopMoney),2) : "RR --";
+   string stopText=hasStop ? (stopMoney>0 ? "鎖利 +" : "SL -")+DoubleToString(MathAbs(stopMoney),2) : "未設 SL";
+   CardText(p+"1",rr+"  "+stopText+StringFormat("  %.4f lots",volume),378,72,11,clrWhite,true);
   }
 
 void SyncLines()
@@ -921,7 +920,6 @@ void SyncLines()
       if(!PositionSelectByTicket(tk))
          LvDrop(n);
      }
-   ShowRR();
   }
 
 // move the selected line (SL or TP) of the newest position by one step; dir = +1 up, -1 down
@@ -972,6 +970,7 @@ long   g_lastMsc = 0;
 
 void UpdateSpeed()
   {
+   SpeedOverlayEnsure();
    MqlTick tk;
    if(!SymbolInfoTick(_Symbol, tk))
       return;
@@ -982,11 +981,8 @@ void UpdateSpeed()
       bool has = g_lastMsc > 0;
       if(has)
         {
-         if(px > g_lastPx)
-            g_lastDir = 1;
-         else if(px < g_lastPx)
-            g_lastDir = -1;
-         double pts = MathAbs(px - g_lastPx) / InpSpeedPoint;
+         g_lastDir=SpeedTickDirection(px,g_lastPx,g_lastDir);
+         double pts = MathAbs(px - g_lastPx) / (InpSpeedPoint>0 ? InpSpeedPoint : 1.0);
          double sec = MathMax((tk.time_msc - g_lastMsc) / 1000.0, 0.001);
          v = pts / sec;
         }
@@ -994,10 +990,15 @@ void UpdateSpeed()
       g_lastMsc = tk.time_msc;
       if(!has || (MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
          return;
-      bool hot = v >= InpSpeedThr;
+      int direction=g_lastDir;
+      int highlight=SpeedHighlightDirection(v,InpSpeedThr,direction);
+      datetime barTime=iTime(_Symbol,_Period,0);
+      // Always send the current state, including zero to restore the native candle.
+      if(g_speedIndicator!=INVALID_HANDLE)
+         EventChartCustom(0,MAMBA_SPEED_EVENT,(long)barTime,(double)highlight,MAMBA_SPEED_TAG);
       string nm = PFX + "speed";
-      string arrow = g_lastDir > 0 ? "▲ " : (g_lastDir < 0 ? "▼ " : "");
-      string txt = arrow + "Tick pts/s  " + DoubleToString(v, 2) + (hot ? "  ★" : "");
+      string arrow = direction > 0 ? "▲ " : (direction < 0 ? "▼ " : "");
+      string txt = arrow + DoubleToString(v, 2);          // arrow + value only
       if(ObjectFind(0, nm) < 0)
         {
          // next to the live candle at the current price; the chart is shifted from the right border so the text has room
@@ -1013,10 +1014,13 @@ void UpdateSpeed()
                ChartSetDouble(0, CHART_SHIFT_SIZE, 20.0);
            }
         }
-      ObjectSetInteger(0, nm, OBJPROP_TIME, iTime(_Symbol, _Period, 0) + InpSpeedOff * g_tfSec);
+      ENUM_ANCHOR_POINT anc = ANCHOR_LEFT;                // right of the live candle
+      datetime tAt = iTime(_Symbol, _Period, 0) + InpSpeedOff * g_tfSec;
+      ObjectSetInteger(0, nm, OBJPROP_ANCHOR, anc);
+      ObjectSetInteger(0, nm, OBJPROP_TIME, tAt);
       ObjectSetDouble(0, nm, OBJPROP_PRICE, px);
       ObjectSetString(0, nm, OBJPROP_TEXT, txt);
-      ObjectSetInteger(0, nm, OBJPROP_COLOR, hot ? C'255,152,0' : (g_lastDir > 0 ? C'0,230,150' : (g_lastDir < 0 ? C'255,90,90' : clrWhite)));
+      ObjectSetInteger(0, nm, OBJPROP_COLOR, highlight!=0 ? SpeedDirectionColor(direction) : (color)ChartGetInteger(0,CHART_COLOR_FOREGROUND));
      }
   }
 
@@ -1154,6 +1158,7 @@ int TblIdx(int key)
 
 void DaySet(string st, double pct, bool tbl)
   {
+   if(g_dayState!=st) DayConfirmReset();
    g_dayState = st;
    g_dayPct = pct;
    g_dayFromTbl = tbl;
@@ -1228,9 +1233,9 @@ datetime KeyToMid(int key)
    return StructToTime(q);
   }
 
-void DayUpdate()
+void DayUpdate(datetime at=0)
   {
-   datetime nowET = SrvToET(TimeCurrent());
+   datetime nowET = SrvToET(at>0 ? at : TimeCurrent());
    MqlDateTime t;
    TimeToStruct(nowET, t);
    int key = t.year * 10000 + t.mon * 100 + t.day;
@@ -1414,11 +1419,16 @@ void DayDraw()
 
 void OnTick()
   {
+   if(InpLocalShow && InpDayShow && !(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
+      LocalTick();
+   CaptureInitialRisks(); // before breakeven or partial exits
    AutoBreakeven();
    PartialTakeProfit();
-   if(TN_Enable)
+   if(TN_Enable && !InpBacktestMode)
       TN_Scan();
    GuardTick();
+   PlanRefresh();
+   ShowRR();
    if(InpDragLines)
       SyncLines();
    if(InpSpeedShow)
@@ -1469,9 +1479,10 @@ void OnTick()
       DayUpdate();
       DayDraw();
      }
+   PlanRefresh();
    ExtendList(g_all);
    ExtendList(g_prov);
-   Comment("Mamba v9 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
+   Comment("Mamba v9.28 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
    ChartRedraw();
   }
 //+------------------------------------------------------------------+
@@ -1479,24 +1490,72 @@ void OnTick()
 // ---------- manual keys (keyboard events also work in the strategy tester visual mode) ----------
 void ManualOpen(bool buy)
   {
-   CTrade t;
-   t.SetExpertMagicNumber(InpMagic + 1);   // manual trades don't count toward the EA's max-open limit
-   t.SetTypeFillingBySymbol(_Symbol);
-   double px = buy ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double sl = 0, tp = 0;
-   if(InpManSL > 0)
+   DayUpdate();
+   MqlTick quote;
+   if(!SymbolInfoTick(_Symbol,quote) || quote.bid<=0 || quote.ask<=0)
+     { GuardMessage("無有效報價，未下單",clrTomato); return; }
+   double px=buy ? quote.ask : quote.bid;
+   bool fixedRisk=InpFixedRisk && !InpBacktestMode;
+   double sl=0,tp=0,lots=InpBacktestMode ? InpBacktestLots : InpManLots,loss=0;
+   if(InpBacktestMode)
      {
-      sl = buy ? px - InpManSL : px + InpManSL;
-      double rr = InpPTP ? InpTP3_R : InpManRR;     // partials on: hard TP at TP3, TP1/TP2 closed by the EA
-      if(rr > 0)
-         tp = buy ? px + InpManSL * rr : px - InpManSL * rr;
+      double minLots=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+      double maxLots=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
+      double step=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+      if(!MathIsValidNumber(lots) || lots<minLots || lots>maxLots || step<=0 ||
+         MathAbs(lots/step-MathRound(lots/step))>1e-7)
+        { GuardMessage("未下單：回測固定手數不符合券商限制",clrTomato); return; }
      }
-   sl = NormalizeDouble(sl, _Digits);
-   tp = NormalizeDouble(tp, _Digits);
-   if(buy)
-      t.Buy(InpManLots, _Symbol, 0, sl, tp, "MambaManual");
+   double rr=InpPTP ? InpTP3_R : InpManRR;
+   string why;
+   if(fixedRisk)
+     {
+      PlanEnsure();
+      sl=TradePrice(g_planStops[buy ? 0 : 1]);
+      if(!RiskLots(buy,px,sl,g_planRisk,lots,loss,why))
+        { GuardMessage("未下單："+why,clrTomato); return; }
+     }
+   else if(InpManSL>0)
+      sl=TradePrice(buy ? px-InpManSL : px+InpManSL);
+   double baseLots=lots;
+   if(!DayScaleLots(baseLots,fixedRisk,lots,why))
+     { GuardMessage("未下單："+why,clrTomato); return; }
+   if(fixedRisk && g_planTPCustom[buy ? 0 : 1]) tp=PlanTarget(buy ? 0 : 1);
+   else if(sl>0 && rr>0) tp=TradePrice(px+(buy ? 1 : -1)*MathAbs(px-sl)*rr);
+   double stopDistance=SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)*_Point;
+   if((sl>0 && (buy ? sl>=quote.bid || quote.bid-sl<stopDistance : sl<=quote.ask || sl-quote.ask<stopDistance)) ||
+      (tp>0 && (buy ? tp<=quote.bid || tp-quote.bid<stopDistance : tp>=quote.ask || quote.ask-tp<stopDistance)))
+     { GuardMessage("未下單：SL / TP 太靠近現價或方向錯誤",clrTomato); return; }
+   double margin=0;
+   if(!OrderCalcMargin(buy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL,_Symbol,lots,px,margin) || margin>AccountInfoDouble(ACCOUNT_MARGIN_FREE))
+     { GuardMessage("未下單：可用保證金不足或無法計算",clrTomato); return; }
+   // Adding to / reversing a netting position changes its shared SL and defeats per-trade risk sizing.
+   if(fixedRisk && AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING && PositionSelect(_Symbol))
+     { GuardMessage("未下單：淨額帳戶此商品已有持倉，無法獨立固定每筆風險",clrTomato); return; }
+   if(!DayConfirmPress(buy,DayKey(TimeCurrent()),GetTickCount64()))
+     {
+      string warning="LOW 低流動：手數為 HIGH 的 "+DoubleToString(InpLowLotsPct,1)+"%（"+
+                     DoubleToString(lots,fixedRisk ? 0 : 4)+" lots），10 秒內再按 "+(buy ? "B" : "S")+" 確認";
+      GuardMessage(warning,clrTomato);
+      if(!MQLInfoInteger(MQL_TESTER)) Alert(warning);
+      return;
+     }
+   if(!GuardAllow(buy)) return;
+   CTrade t;
+   t.SetExpertMagicNumber(InpMagic+1);
+   t.SetTypeFillingBySymbol(_Symbol);
+   bool sent=buy ? t.Buy(lots,_Symbol,0,sl,tp,"MambaManual") : t.Sell(lots,_Symbol,0,sl,tp,"MambaManual");
+   uint code=t.ResultRetcode();
+   if(!sent || (code!=TRADE_RETCODE_DONE && code!=TRADE_RETCODE_DONE_PARTIAL && code!=TRADE_RETCODE_PLACED))
+      GuardMessage("下單失敗："+t.ResultRetcodeDescription(),clrTomato);
    else
-      t.Sell(InpManLots, _Symbol, 0, sl, tp, "MambaManual");
+     {
+      GuardMessage("已送出 "+(buy ? "BUY " : "SELL ")+DoubleToString(lots,fixedRisk ? 0 : 4)+" lots",clrSpringGreen);
+      if(code==TRADE_RETCODE_DONE || code==TRADE_RETCODE_DONE_PARTIAL) PlanCancel();
+      ShowRR();
+      if(InpDragLines) SyncLines();
+     }
+   ChartRedraw();
   }
 
 void ManualBreakeven()
@@ -1675,7 +1734,9 @@ void PartialTakeProfit()
          continue;
       double r = (isBuy ? bid - entry : entry - ask) / risk;
       int stage = g_ptStage[idx];
-      if(r >= InpTP3_R)
+      double finalTP=PositionGetDouble(POSITION_TP);
+      double finalR=finalTP>0 && (isBuy ? finalTP>entry : finalTP<entry) ? MathAbs(finalTP-entry)/risk : InpTP3_R;
+      if(r >= finalR)
          stage = MathMax(stage, 3);
       else
          if(r >= InpTP2_R)
@@ -1726,6 +1787,9 @@ int KeyFromScan(int sc)
       case 0x11: return 'W';
       case 0x2D: return 'X';
       case 0x02: return '1';
+      case 0x19: return 'P';
+      case 0x03: return '2';
+      case 0x04: return '3';
       case 0x48: return 38;   // arrow up
       case 0x50: return 40;   // arrow down
       case 0x4B: return 37;   // arrow left
@@ -1769,7 +1833,7 @@ void GuardMessage(string txt, color col)
       ObjectCreate(0, nm, OBJ_LABEL, 0, 0, 0);
       ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_LEFT_UPPER);
       ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, 12);
-      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, 134);
+      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, 160);   // below the OBTR / DAY / DAY RISK / LOCAL panel
       ObjectSetString(0, nm, OBJPROP_FONT, "Microsoft YaHei UI Bold");
       ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 12);
       SetCommon(nm);
@@ -1847,29 +1911,14 @@ int EaCharts(long &ids[])
 
 void ActiveBanner(bool on, string txt = "")
   {
-   string nm = PFX + "active";
+   string name=PFX+"active";
    if(!on)
-     {
-      ObjectDelete(0, nm);
-      ChartRedraw();
-      return;
-     }
-   if(ObjectFind(0, nm) < 0)
-     {
-      ObjectCreate(0, nm, OBJ_LABEL, 0, 0, 0);
-      ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_LEFT_LOWER);
-      ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
-      ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, 10);
-      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, 50);
-      ObjectSetString(0, nm, OBJPROP_FONT, "Microsoft YaHei UI Bold");
-      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 13);
-      ObjectSetInteger(0, nm, OBJPROP_COLOR, C'0,230,150');
-      SetCommon(nm);
-     }
-   ObjectSetString(0, nm, OBJPROP_TEXT, txt);
+     { ObjectDelete(0,name); ChartRedraw(); return; }
+   string timeframe=EnumToString(_Period);
+   StringReplace(timeframe,"PERIOD_","");
+   CardText(name,"▶ 目前圖表："+_Symbol+"  "+timeframe,10,48,13,C'52,211,153',false,true);
    ChartRedraw();
   }
-
 // this chart is where the keys arrive: show it here, hide it on the other EA charts
 void MarkActive()
   {
@@ -1894,7 +1943,14 @@ void SwitchChart(int dir)
    for(int i = 0; i < n; i++)
       if(ids[i] == ChartID())
          me = i;
-   long target = ids[(me + dir + n) % n];
+   int to = me + dir;
+   if(to < 0 || to >= n)
+     {
+      // first / last chart: stay here instead of wrapping around to the other end
+      ActiveBanner(true, "▶ 鍵盤操作中：" + _Symbol + (dir < 0 ? "（已是最左邊的視窗）" : "（已是最右邊的視窗）"));
+      return;
+     }
+   long target = ids[to];
    ActiveBanner(false);
    ChartSetInteger(target, CHART_BRING_TO_TOP, true);
    EventChartCustom(target, EV_ACTIVATE, 0, 0, "");
@@ -1904,7 +1960,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
   {
    if(id == CHARTEVENT_CUSTOM + EV_ACTIVATE)
      {
-      ActiveBanner(true, "▶ 已切換到此視窗：" + _Symbol + "（按任一鍵確認鍵盤在這裡）");
+      ActiveBanner(true, "▶ 已切換到此視窗：" + _Symbol);
       return;
      }
    if(id == CHARTEVENT_CUSTOM + EV_DEACTIVATE)
@@ -1912,27 +1968,15 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       ActiveBanner(false);
       return;
      }
+   if(id==CHARTEVENT_CLICK || id==CHARTEVENT_OBJECT_CLICK) MarkActive();
+   if(id==CHARTEVENT_CHART_CHANGE && g_planMode) { PlanRefresh(); return; }
+   if(DragMouseEvent(id,lparam,dparam,sparam)) return;
+   if(PlanEvent(id,lparam,dparam,sparam)) return;
    if(id != CHARTEVENT_KEYDOWN)
       return;
    bool isRepeat = false;
    int key = ResolveKey(lparam, sparam, isRepeat);
-
-   string nm = PFX + "keyprobe";
-   if(ObjectFind(0, nm) < 0)
-     {
-      ObjectCreate(0, nm, OBJ_LABEL, 0, 0, 0);
-      ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_LEFT_LOWER);
-      ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, 10);
-      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, 30);
-      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 10);
-      ObjectSetInteger(0, nm, OBJPROP_COLOR, clrYellow);
-      ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
-      ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
-     }
-   string shown = (key >= 32 && key < 127) ? " -> '" + CharToString((uchar)key) + "'" : "";
-   ObjectSetString(0, nm, OBJPROP_TEXT, "last key code = " + (string)lparam + shown + (lparam == 229 ? (key != 229 ? " (輸入法開啟，已自動辨識)" : " (輸入法開啟，無法辨識)") : "") + (isRepeat ? " [repeat]" : "") + "  sparam=" + sparam);
-   PrintFormat("[Mamba] KEYDOWN code=%d key=%d repeat=%s sparam=%s dparam=%.0f", (int)lparam, key, isRepeat ? "yes" : "no", sparam, dparam);
-   ChartRedraw();
+   if(g_liveDragging) LiveDragCancel();
 
    if(!InpKeys)
       return;
@@ -1944,19 +1988,18 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
      }
    MarkActive();
    bool orderKey = key == 'B' || key == 'S' || key == 'C' || key == 'E';
-   if(orderKey && isRepeat && InpIgnoreRepeat)
+   if(orderKey && isRepeat && (InpIgnoreRepeat || ((key=='B' || key=='S') && g_dayState=="LOW")))
       return;                                           // holding the key down must not fire more orders
 
+   // Order/position commands have priority over every planner key.
    if(key == 'B' || key == 'S')
-     {
-      if(GuardAllow(key == 'B'))
-         ManualOpen(key == 'B');
-     }
-   else if(key == 'E')
-      ManualBreakeven();
-   else if(key == 'C')
-      ManualCloseAll();
-   else if(InpDragLines && key == '1')
+     { ManualOpen(key == 'B'); return; }
+   if(key == 'E')
+     { ManualBreakeven(); return; }
+   if(key == 'C')
+     { ManualCloseAll(); return; }
+   if(PlanKey(key,isRepeat)) return;
+   if(InpDragLines && key == '1')
       g_selKind = (g_selKind == 1 ? 2 : 1);   // toggle SL <-> TP
    else if(InpDragLines && (key == 'W' || key == 38))
       Nudge(1);
@@ -1964,9 +2007,19 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       Nudge(-1);
   }
 
+void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &request,const MqlTradeResult &result)
+  {
+   if(trans.type!=TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(trans.deal)) return;
+   if(HistoryDealGetString(trans.deal,DEAL_SYMBOL)!=_Symbol) return;
+   long magic=HistoryDealGetInteger(trans.deal,DEAL_MAGIC);
+   long entry=HistoryDealGetInteger(trans.deal,DEAL_ENTRY);
+   if((magic==InpMagic || magic==InpMagic+1) && (entry==DEAL_ENTRY_IN || entry==DEAL_ENTRY_INOUT))
+      PlanCancel();
+  }
+
 void OnTimer()
   {
-   if(TN_Enable)
+   if(TN_Enable && !InpBacktestMode)
       TN_Scan();
   }
 
@@ -1977,11 +2030,21 @@ void ResetLateState()
    ArrayResize(g_lvN, 0);
    ArrayResize(g_lvV, 0);
    ArrayResize(g_lvP, 0);
+   g_planEntry=0; g_planSL=0; g_planRisk=InpRiskMoney; g_planMode=false; g_planBuy=true; g_planSelected=1; g_planMouseObject="";
+   ArrayInitialize(g_planEntries,0); ArrayInitialize(g_planStops,0);
+   ArrayInitialize(g_planTP,0); ArrayInitialize(g_planTPCustom,false);
+   ArrayInitialize(g_planSeedTop,0); ArrayInitialize(g_planSeedBot,0);
+   ArrayInitialize(g_planTouched,false); ArrayInitialize(g_planGroup,false);
+   g_dragOwner=0; g_dragButtonHeld=false; g_liveDragging=false; g_liveLeftDown=false; g_planLeftDown=false;
+   g_lastMsc=0; g_lastPx=0; g_lastDir=0;
+   DayConfirmReset();
    g_dayDoneKey = 0;
    g_dayState = "PENDING";
    g_dayPct = EMPTY_VALUE;
    g_dayFromTbl = false;
+   LocalReset();
   }
 
 // TradingNote journal (inputs appear at the end of the input list)
 #include "TradingNote_MT5.mqh"
+#include "obtr_local.mqh"

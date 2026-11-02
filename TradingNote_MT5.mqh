@@ -1,14 +1,14 @@
 ﻿//+------------------------------------------------------------------+
-//| TradingNote journal (MT5 port of "TradingNote MT4 Journal v4").  |
+//| TradingNote MT5 Journal v5 (entry OBTR snapshot).  |
 //| Tracks every open position (MFE/MAE, R milestones, SL/TP changes, |
 //| spread, context) and appends one TSV row per closed position.    |
-//| Same 85-column layout as the MT4 v4 journal, source = MT5.       |
+//| v5: 95 columns, including entry-time OBTR context; source = MT5.       |
 //+------------------------------------------------------------------+
 input group "TradingNote Journal 交易日誌"
 input bool            TN_Enable              = true;                                   // 啟用 TradingNote 交易紀錄
-input string          TN_JournalFileName     = "TradingNote_MT5_Journal_v4.tsv";       // 日誌檔名 (MQL5\Files)
-input string          TN_StateFileName       = "TradingNote_MT5_OpenState_v4.tsv";     // 持倉狀態檔名
-input string          TN_ExportedFileName    = "TradingNote_MT5_ExportedTickets_v4.txt"; // 已匯出單號檔名
+input string          TN_JournalFileName     = "TradingNote_MT5_Journal_v5.tsv";       // 日誌檔名 (MQL5\Files)
+input string          TN_StateFileName       = "TradingNote_MT5_OpenState_v5.tsv";     // 持倉狀態檔名
+input string          TN_ExportedFileName    = "TradingNote_MT5_ExportedTickets_v5.txt"; // 已匯出單號檔名
 input int             TN_TimerSeconds        = 1;                                      // 掃描間隔 (秒)
 input long            TN_MagicFilter         = -1;                                     // 只記錄此 Magic (-1 = 全部手動及 EA 單)
 input ENUM_TIMEFRAMES TN_AnalysisTimeframe   = PERIOD_H1;                              // 盤勢分析週期
@@ -83,6 +83,16 @@ struct TNTracker
    double            brokerUtcOffset;
    string            orderComment;
    string            captureQuality;
+   string            obtrProfile;
+   string            obtrDayET;
+   string            obtrState;
+   double            obtrPercentile;
+   string            obtrRisk;
+   string            obtrSource;
+   string            obtrPhase;
+   string            obtrValidation;
+   datetime          obtrCapturedAt;
+   string            obtrCaptureQuality;
    int               ctxTries;      // >0 = entry context not complete yet, retries left (not saved)
   };
 
@@ -95,6 +105,13 @@ uint      tnLastStateSaveAt = 0;
 string tnHSym[];
 int    tnHFast[], tnHSlow[], tnHAdx[], tnHAtr[];
 
+// Existing chart inputs can retain the old default filenames across recompiles.
+string TN_JournalPath()
+  { return TN_JournalFileName=="TradingNote_MT5_Journal_v4.tsv" ? "TradingNote_MT5_Journal_v5.tsv" : TN_JournalFileName; }
+string TN_StatePath()
+  { return TN_StateFileName=="TradingNote_MT5_OpenState_v4.tsv" ? "TradingNote_MT5_OpenState_v5.tsv" : TN_StateFileName; }
+string TN_ExportedPath()
+  { return TN_ExportedFileName=="TradingNote_MT5_ExportedTickets_v4.txt" ? "TradingNote_MT5_ExportedTickets_v5.txt" : TN_ExportedFileName; }
 // ---------- helpers ----------
 string TN_Clean(string value)
   {
@@ -357,7 +374,7 @@ void TN_AddExported(long ticket)
    int count = ArraySize(tnExported);
    ArrayResize(tnExported, count + 1);
    tnExported[count] = ticket;
-   int handle = FileOpen(TN_ExportedFileName, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int handle = FileOpen(TN_ExportedPath(), FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
    if(handle == INVALID_HANDLE)
      {
       Print("TradingNote: cannot write exported-ticket checkpoint. Error ", GetLastError());
@@ -368,10 +385,9 @@ void TN_AddExported(long ticket)
    FileClose(handle);
   }
 
-void TN_LoadExported()
+void TN_LoadExportedFile(string filename)
   {
-   ArrayResize(tnExported, 0);
-   int handle = FileOpen(TN_ExportedFileName, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int handle = FileOpen(filename, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
    if(handle == INVALID_HANDLE)
       return;
    while(!FileIsEnding(handle))
@@ -384,6 +400,14 @@ void TN_LoadExported()
       tnExported[count] = ticket;
      }
    FileClose(handle);
+  }
+
+void TN_LoadExported()
+  {
+   ArrayResize(tnExported,0);
+   if(TN_ExportedPath()=="TradingNote_MT5_ExportedTickets_v5.txt")
+      TN_LoadExportedFile("TradingNote_MT5_ExportedTickets_v4.txt");
+   TN_LoadExportedFile(TN_ExportedPath());
   }
 
 bool TN_PassesFilter()
@@ -423,6 +447,35 @@ void TN_FillContext(TNTracker &t)
       t.ctxTries = 0;
   }
 
+// Rebuild the causal day context at entry time, preserving the dashboard's current day.
+// Other symbols are explicitly unavailable: never attach this chart's OBTR to another symbol.
+void TN_CaptureOBTR(TNTracker &t,bool migrated=false)
+  {
+   t.obtrProfile=""; t.obtrDayET=""; t.obtrState="UNAVAILABLE";
+   t.obtrPercentile=EMPTY_VALUE; t.obtrRisk="N/A"; t.obtrSource="unavailable_symbol";
+   t.obtrPhase=""; t.obtrValidation="";
+   t.obtrCapturedAt=TimeCurrent();
+   t.obtrCaptureQuality=migrated ? "reconstructed_v4" : (t.trackingDelaySeconds>MathMax(5,TN_TimerSeconds*2) ? "reconstructed_late_attach" : "entry_snapshot");
+   if(t.symbol!=_Symbol) return;
+   datetime entryET=SrvToET(t.openTime);
+   t.obtrDayET=TimeToString(entryET,TIME_DATE);
+   t.obtrProfile=DayIsNas() ? "NAS100" : "US30";
+   t.obtrPhase=entryET>=D'2026.10.08 00:00' ? "FORWARD" : "SEEN_DATA";
+   t.obtrValidation=DayIsNas() ? "SHADOW_UNVALIDATED" : "NOT_VALIDATED_FORWARD_FILTER";
+   int savedKey=g_dayDoneKey;
+   string savedState=g_dayState;
+   double savedPct=g_dayPct;
+   bool savedTable=g_dayFromTbl;
+   g_dayDoneKey=0;
+   DayUpdate(t.openTime);
+   t.obtrState=g_dayState;
+   t.obtrPercentile=g_dayPct;
+   t.obtrRisk=g_dayState=="LOW" ? "HIGH_STOP_RISK" : ((g_dayState=="HIGH" || g_dayState=="MID") ? "NORMAL" : "N/A");
+   bool valid=g_dayPct!=EMPTY_VALUE;
+   t.obtrSource=!valid ? (g_dayState=="PENDING" ? "pending_at_entry" : "unavailable_history") :
+                (g_dayFromTbl ? "research_table" : (t.obtrPhase=="FORWARD" && ArraySize(g_sLB)==60 && ArraySize(g_sLO)==60 ? "research_seed_broker_m1" : "broker_m1"));
+   g_dayDoneKey=savedKey; g_dayState=savedState; g_dayPct=savedPct; g_dayFromTbl=savedTable;
+  }
 // the currently selected position starts being tracked
 void TN_AddSelected()
   {
@@ -494,6 +547,7 @@ void TN_AddSelected()
    t.captureQuality = t.trackingDelaySeconds <= MathMax(5, TN_TimerSeconds * 2) ? "complete" : "attached_mid_trade";
    t.openTradesAtEntry = TN_CountPositions("");
    t.sameSymbolTradesAtEntry = TN_CountPositions(t.symbol);
+   TN_CaptureOBTR(t);
 
    int count = ArraySize(tnTrackers);
    ArrayResize(tnTrackers, count + 1);
@@ -657,16 +711,24 @@ string TN_ExitReason(TNTracker &t, double closePrice, double exitSpreadPoints, d
 
 bool TN_AppendJournal(string line)
   {
-   int handle = FileOpen(TN_JournalFileName, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int handle = FileOpen(TN_JournalPath(), FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
    if(handle == INVALID_HANDLE)
      {
       Print("TradingNote: cannot open journal. Error ", GetLastError());
       return false;
      }
-   if(FileSize(handle) == 0)
+   string header = "record_version\tsource\taccount\tticket\tmagic\tdate\ttime\tclose_time\tsymbol\tdirection\tlots\tentry\tstop_loss\ttake_profit\texit_price\tinitial_risk_points\tinitial_risk_money\tgross_profit\tcommission\tswap\tnet_profit\tgross_r\tnet_r\tmfe_price\tmfe_r\tmae_price\tmae_r\texit_efficiency_pct\tentry_spread_points\texit_spread_points\tmax_spread_points\tspread_cost_estimate\texit_reason\texit_slippage_points\tregime\tvolatility\thtf_alignment\tsession\tbroker_utc_offset\tcomment\tcapture_quality\ttracking_started_at\ttracking_delay_seconds\tmonitored_seconds\tmonitoring_gap_seconds\tmonitoring_coverage_pct\tsample_count\tholding_seconds\tmfe_time\tmfe_seconds\tmae_time\tmae_seconds\tfirst_0_5r_seconds\tfirst_1r_seconds\tfirst_1_5r_seconds\tfirst_2r_seconds\tfirst_2_5r_seconds\tfirst_3r_seconds\tfirst_minus_0_5r_seconds\tfirst_minus_1r_seconds\tfinal_stop_loss\tfinal_take_profit\tstop_change_count\tfirst_stop_change_time\tbreakeven_time\ttake_profit_change_count\tfavorable_seconds\tadverse_seconds\tfavorable_time_pct\tplanned_rr\tmax_locked_r\tmax_risk_r\tmax_giveback_r\tsl_tighten_count\tsl_widen_count\tentry_atr_points\tentry_adx\tentry_ema_gap_points\tentry_previous_day_position_pct\tbalance_at_entry\tequity_at_entry\tfree_margin_at_entry\trisk_pct_equity\topen_trades_at_entry\tsame_symbol_trades_at_entry\tobtr_profile\tobtr_day_et\tobtr_state\tobtr_percentile\tobtr_day_risk\tobtr_source\tobtr_phase\tobtr_validation\tobtr_captured_at\tobtr_capture_quality";
+   if(FileSize(handle)==0)
+      FileWriteString(handle,header+"\r\n");
+   else
      {
-      string header = "record_version\tsource\taccount\tticket\tmagic\tdate\ttime\tclose_time\tsymbol\tdirection\tlots\tentry\tstop_loss\ttake_profit\texit_price\tinitial_risk_points\tinitial_risk_money\tgross_profit\tcommission\tswap\tnet_profit\tgross_r\tnet_r\tmfe_price\tmfe_r\tmae_price\tmae_r\texit_efficiency_pct\tentry_spread_points\texit_spread_points\tmax_spread_points\tspread_cost_estimate\texit_reason\texit_slippage_points\tregime\tvolatility\thtf_alignment\tsession\tbroker_utc_offset\tcomment\tcapture_quality\ttracking_started_at\ttracking_delay_seconds\tmonitored_seconds\tmonitoring_gap_seconds\tmonitoring_coverage_pct\tsample_count\tholding_seconds\tmfe_time\tmfe_seconds\tmae_time\tmae_seconds\tfirst_0_5r_seconds\tfirst_1r_seconds\tfirst_1_5r_seconds\tfirst_2r_seconds\tfirst_2_5r_seconds\tfirst_3r_seconds\tfirst_minus_0_5r_seconds\tfirst_minus_1r_seconds\tfinal_stop_loss\tfinal_take_profit\tstop_change_count\tfirst_stop_change_time\tbreakeven_time\ttake_profit_change_count\tfavorable_seconds\tadverse_seconds\tfavorable_time_pct\tplanned_rr\tmax_locked_r\tmax_risk_r\tmax_giveback_r\tsl_tighten_count\tsl_widen_count\tentry_atr_points\tentry_adx\tentry_ema_gap_points\tentry_previous_day_position_pct\tbalance_at_entry\tequity_at_entry\tfree_margin_at_entry\trisk_pct_equity\topen_trades_at_entry\tsame_symbol_trades_at_entry";
-      FileWriteString(handle, header + "\r\n");
+      string existing=FileReadString(handle);
+      if(existing!=header)
+        {
+         Print("TradingNote: journal schema mismatch. Select a new v5 journal filename: ",TN_JournalPath());
+         FileClose(handle);
+         return false;
+        }
      }
    FileSeek(handle, 0, SEEK_END);
    FileWriteString(handle, line + "\r\n");
@@ -763,8 +825,8 @@ bool TN_ExportClosed(int index)
       quality = quality == "" || quality == "complete" ? "missing_initial_sl" : quality + "+missing_initial_sl";
 
    string v[];
-   ArrayResize(v, 85);
-   v[0] = "4";
+   ArrayResize(v, 95);
+   v[0] = "5";
    v[1] = "TradingNote MT5 EA";
    v[2] = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
    v[3] = IntegerToString(ticket);
@@ -849,6 +911,16 @@ bool TN_ExportClosed(int index)
    v[82] = TN_Num(t.riskPctEquity, 4);
    v[83] = IntegerToString(t.openTradesAtEntry);
    v[84] = IntegerToString(t.sameSymbolTradesAtEntry);
+   v[85] = t.obtrProfile;
+   v[86] = t.obtrDayET;
+   v[87] = t.obtrState;
+   v[88] = TN_Num(t.obtrPercentile,2);
+   v[89] = t.obtrRisk;
+   v[90] = t.obtrSource;
+   v[91] = t.obtrPhase;
+   v[92] = t.obtrValidation;
+   v[93] = TN_Date(t.obtrCapturedAt)+" "+TN_Time(t.obtrCapturedAt);
+   v[94] = t.obtrCaptureQuality;
 
    string line = v[0];
    for(int i = 1; i < ArraySize(v); i++)
@@ -856,7 +928,7 @@ bool TN_ExportClosed(int index)
    if(!TN_AppendJournal(line))
       return false;
    TN_AddExported(ticket);
-   Print("TradingNote: exported closed ticket ", ticket, " to ", TN_JournalFileName);
+   Print("TradingNote: exported closed ticket ", ticket, " to ", TN_JournalPath());
    return true;
   }
 
@@ -870,22 +942,91 @@ void TN_Remove(int index)
 
 void TN_SaveState()
   {
-   int handle = FileOpen(TN_StateFileName, FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, '\t');
+   int handle = FileOpen(TN_StatePath(), FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, '\t');
    if(handle == INVALID_HANDLE)
      {
       Print("TradingNote: cannot save open-state file. Error ", GetLastError());
       return;
      }
-   FileWrite(handle, "ticket", "position_id", "symbol", "type", "lots", "open_time", "open_price", "initial_stop", "take_profit", "risk_price", "risk_money", "best_exit", "worst_exit", "tracking_started", "last_observed", "mfe_time", "mae_time", "tracking_delay", "monitoring_gap", "monitored_seconds", "favorable_seconds", "adverse_seconds", "sample_count", "first_05r", "first_10r", "first_15r", "first_20r", "first_25r", "first_30r", "first_minus_05r", "first_minus_10r", "last_stop", "last_take_profit", "stop_change_count", "take_profit_change_count", "first_stop_change_time", "breakeven_time", "entry_spread", "max_spread", "regime", "volatility", "htf", "session", "utc_offset", "comment", "quality", "planned_rr", "max_locked_r", "max_risk_r", "max_giveback_r", "sl_tighten_count", "sl_widen_count", "entry_atr_points", "entry_adx", "entry_ema_gap_points", "entry_previous_day_position_pct", "balance_at_entry", "equity_at_entry", "free_margin_at_entry", "risk_pct_equity", "open_trades_at_entry", "same_symbol_trades_at_entry");
+   FileWriteString(handle,"ticket\tposition_id\tsymbol\ttype\tlots\topen_time\topen_price\tinitial_stop\ttake_profit\trisk_price\trisk_money\tbest_exit\tworst_exit\ttracking_started\tlast_observed\tmfe_time\tmae_time\ttracking_delay\tmonitoring_gap\tmonitored_seconds\tfavorable_seconds\tadverse_seconds\tsample_count\tfirst_05r\tfirst_10r\tfirst_15r\tfirst_20r\tfirst_25r\tfirst_30r\tfirst_minus_05r\tfirst_minus_10r\tlast_stop\tlast_take_profit\tstop_change_count\ttake_profit_change_count\tfirst_stop_change_time\tbreakeven_time\tentry_spread\tmax_spread\tregime\tvolatility\thtf\tsession\tutc_offset\tcomment\tquality\tplanned_rr\tmax_locked_r\tmax_risk_r\tmax_giveback_r\tsl_tighten_count\tsl_widen_count\tentry_atr_points\tentry_adx\tentry_ema_gap_points\tentry_previous_day_position_pct\tbalance_at_entry\tequity_at_entry\tfree_margin_at_entry\trisk_pct_equity\topen_trades_at_entry\tsame_symbol_trades_at_entry\tobtr_profile\tobtr_day_et\tobtr_state\tobtr_percentile\tobtr_day_risk\tobtr_source\tobtr_phase\tobtr_validation\tobtr_captured_at\tobtr_capture_quality\r\n");
    for(int i = 0; i < ArraySize(tnTrackers); i++)
      {
       TNTracker t = tnTrackers[i];
-      FileWrite(handle, t.ticket, t.positionId, t.symbol, t.type, t.lots, (long)t.openTime, t.openPrice, t.initialStop, t.takeProfit, t.initialRiskPrice, t.initialRiskMoney, t.bestExitPrice, t.worstExitPrice,
-                (long)t.trackingStartedAt, (long)t.lastObservedAt, (long)t.mfeTime, (long)t.maeTime, t.trackingDelaySeconds, t.monitoringGapSeconds, t.monitoredSeconds, t.favorableSeconds, t.adverseSeconds, t.sampleCount,
-                t.first05RSeconds, t.first10RSeconds, t.first15RSeconds, t.first20RSeconds, t.first25RSeconds, t.first30RSeconds, t.firstMinus05RSeconds, t.firstMinus10RSeconds, t.lastStop, t.lastTakeProfit,
-                t.stopChangeCount, t.takeProfitChangeCount, (long)t.firstStopChangeTime, (long)t.breakEvenTime, t.entrySpreadPoints, t.maxSpreadPoints, t.regime, t.volatility, t.htfAlignment, t.session,
-                t.brokerUtcOffset, TN_Clean(t.orderComment), t.captureQuality, t.plannedRR, t.maxLockedR, t.maxRiskR, t.maxGivebackR, t.slTightenCount, t.slWidenCount, t.entryAtrPoints, t.entryAdx,
-                t.entryEmaGapPoints, t.entryPreviousDayPositionPct, t.balanceAtEntry, t.equityAtEntry, t.freeMarginAtEntry, t.riskPctEquity, t.openTradesAtEntry, t.sameSymbolTradesAtEntry);
+      string values[]={(string)(t.ticket),
+         (string)(t.positionId),
+         (string)(t.symbol),
+         (string)(t.type),
+         (string)(t.lots),
+         (string)((long)t.openTime),
+         (string)(t.openPrice),
+         (string)(t.initialStop),
+         (string)(t.takeProfit),
+         (string)(t.initialRiskPrice),
+         (string)(t.initialRiskMoney),
+         (string)(t.bestExitPrice),
+         (string)(t.worstExitPrice),
+         (string)((long)t.trackingStartedAt),
+         (string)((long)t.lastObservedAt),
+         (string)((long)t.mfeTime),
+         (string)((long)t.maeTime),
+         (string)(t.trackingDelaySeconds),
+         (string)(t.monitoringGapSeconds),
+         (string)(t.monitoredSeconds),
+         (string)(t.favorableSeconds),
+         (string)(t.adverseSeconds),
+         (string)(t.sampleCount),
+         (string)(t.first05RSeconds),
+         (string)(t.first10RSeconds),
+         (string)(t.first15RSeconds),
+         (string)(t.first20RSeconds),
+         (string)(t.first25RSeconds),
+         (string)(t.first30RSeconds),
+         (string)(t.firstMinus05RSeconds),
+         (string)(t.firstMinus10RSeconds),
+         (string)(t.lastStop),
+         (string)(t.lastTakeProfit),
+         (string)(t.stopChangeCount),
+         (string)(t.takeProfitChangeCount),
+         (string)((long)t.firstStopChangeTime),
+         (string)((long)t.breakEvenTime),
+         (string)(t.entrySpreadPoints),
+         (string)(t.maxSpreadPoints),
+         (string)(t.regime),
+         (string)(t.volatility),
+         (string)(t.htfAlignment),
+         (string)(t.session),
+         (string)(t.brokerUtcOffset),
+         (string)(TN_Clean(t.orderComment)),
+         (string)(t.captureQuality),
+         (string)(t.plannedRR),
+         (string)(t.maxLockedR),
+         (string)(t.maxRiskR),
+         (string)(t.maxGivebackR),
+         (string)(t.slTightenCount),
+         (string)(t.slWidenCount),
+         (string)(t.entryAtrPoints),
+         (string)(t.entryAdx),
+         (string)(t.entryEmaGapPoints),
+         (string)(t.entryPreviousDayPositionPct),
+         (string)(t.balanceAtEntry),
+         (string)(t.equityAtEntry),
+         (string)(t.freeMarginAtEntry),
+         (string)(t.riskPctEquity),
+         (string)(t.openTradesAtEntry),
+         (string)(t.sameSymbolTradesAtEntry),
+         (string)(t.obtrProfile),
+         (string)(t.obtrDayET),
+         (string)(t.obtrState),
+         (string)(t.obtrPercentile),
+         (string)(t.obtrRisk),
+         (string)(t.obtrSource),
+         (string)(t.obtrPhase),
+         (string)(t.obtrValidation),
+         (string)((long)t.obtrCapturedAt),
+         (string)(t.obtrCaptureQuality)};
+      string row=values[0];
+      for(int c=1;c<ArraySize(values);c++) row+="\t"+values[c];
+      FileWriteString(handle,row+"\r\n");
      }
    FileClose(handle);
   }
@@ -893,12 +1034,16 @@ void TN_SaveState()
 void TN_LoadState()
   {
    ArrayResize(tnTrackers, 0);
-   int handle = FileOpen(TN_StateFileName, FILE_READ | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, '\t');
+   string stateFile=TN_StatePath();
+   if(stateFile=="TradingNote_MT5_OpenState_v5.tsv" && !FileIsExist(stateFile)) stateFile="TradingNote_MT5_OpenState_v4.tsv";
+   int handle = FileOpen(stateFile, FILE_READ | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, '\t');
    if(handle == INVALID_HANDLE)
       return;
+   int columns=0;
    if(!FileIsEnding(handle))
-      for(int c = 0; c < 62; c++)
-         FileReadString(handle);
+      do { FileReadString(handle); columns++; } while(!FileIsLineEnding(handle) && !FileIsEnding(handle));
+   if(columns!=62 && columns!=72)
+     { Print("TradingNote: unsupported open-state schema: ",columns); FileClose(handle); return; }
    while(!FileIsEnding(handle))
      {
       TNTracker t;
@@ -967,6 +1112,20 @@ void TN_LoadState()
       t.riskPctEquity = StringToDouble(FileReadString(handle));
       t.openTradesAtEntry = (int)StringToInteger(FileReadString(handle));
       t.sameSymbolTradesAtEntry = (int)StringToInteger(FileReadString(handle));
+      if(columns==72)
+        {
+         t.obtrProfile=FileReadString(handle);
+         t.obtrDayET=FileReadString(handle);
+         t.obtrState=FileReadString(handle);
+         t.obtrPercentile=StringToDouble(FileReadString(handle));
+         t.obtrRisk=FileReadString(handle);
+         t.obtrSource=FileReadString(handle);
+         t.obtrPhase=FileReadString(handle);
+         t.obtrValidation=FileReadString(handle);
+         t.obtrCapturedAt=(datetime)StringToInteger(FileReadString(handle));
+         t.obtrCaptureQuality=FileReadString(handle);
+        }
+      else TN_CaptureOBTR(t,true);
       int restartGap = t.lastObservedAt > 0 ? (int)MathMax(0, TimeCurrent() - t.lastObservedAt) : 0;
       if(restartGap > MathMax(5, TN_TimerSeconds * 3))
         {
@@ -1032,7 +1191,7 @@ void TN_Init()
    TN_HandleIdx(_Symbol);                              // create the chart symbol's indicators early
    EventSetTimer(MathMax(1, TN_TimerSeconds));
    TN_Scan();
-   Print("TradingNote MT5 journal started. Files: MQL5\\Files\\", TN_JournalFileName);
+   Print("TradingNote MT5 journal started. Files: MQL5\\Files\\", TN_JournalPath());
   }
 
 void TN_Deinit()
