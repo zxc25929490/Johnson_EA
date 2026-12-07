@@ -5,7 +5,7 @@
 //| No automatic entries. Use on a 5-minute US30 / NAS100 chart.     |
 //+------------------------------------------------------------------+
 #property copyright   "MambaFx S/R v9 (MT5 port)"
-#property version     "9.33"
+#property version     "9.35"
 #property description "At the freeze time (default 06:25 Los Angeles) it looks back 24h, builds candidate zones from 15m (2-bar) and 5m (3-bar) swings,"
 #property description "scores them with a logistic model and draws the best 2 above / 2 below price. Manual keys B/S/E/C and Day State / Day Risk panel."
 #include <Trade\Trade.mqh>
@@ -25,9 +25,16 @@ enum ENUM_DAY_PROFILE
    DAYP_NAS   = 2    // NAS100 版 (SHADOW / UNVALIDATED)
   };
 
+enum ENUM_PLAN_SL_MODE
+  {
+   PLAN_SL_FILL_DISTANCE = 0, // 依實際成交價維持規劃停損距離
+   PLAN_SL_ABSOLUTE      = 1  // 舊模式：使用規劃 SL 的固定價位
+  };
+
 input group "Risk 資金風險"
 input double InpRiskMoney = 300.0; // 每筆資金風險金額（帳戶幣別，USD 帳戶即美元）
 input bool   InpFixedRisk = true;  // B/S 使用上述風險金額，自動計算整數手數
+input ENUM_PLAN_SL_MODE InpPlanSLMode = PLAN_SL_FILL_DISTANCE; // 規劃停損模式
 
 input group "Backtest 回測模式"
 input bool InpBacktestMode = false; // ON：停用 P 與交易日記，使用下方固定手數（不套用 LOW/MID 比例）
@@ -139,6 +146,8 @@ datetime T15[]; double O15[], H15[], L15[], C15[];
 // candidate store
 double   cTop[], cBot[];
 double   g_planSeedTop[2], g_planSeedBot[2]; // primary lower support / upper resistance
+string   g_entryBoxes="",g_entryBoxMode="";
+datetime g_entryBoxAt=0;
 datetime cT[];
 int      cKind[], cSec[];
 
@@ -503,6 +512,7 @@ void AddSwings(const datetime &aT[], const double &aH[], const double &aL[], int
 // ---------- compute + draw ----------
 void Compute(bool prov, datetime nowT)
   {
+   g_entryBoxes=""; g_entryBoxMode=prov ? "provisional" : "frozen"; g_entryBoxAt=TimeCurrent();
    int n5 = ArraySize(T5), n15 = ArraySize(T15);
    int i05 = FirstIdx(T5, nowT - 86400);
    int i15 = FirstIdx(T15, nowT - 86400);
@@ -664,6 +674,8 @@ void Compute(bool prov, datetime nowT)
          int tr = r == 1 ? InpTr1 : r == 2 ? InpTr2 : InpTr3;
          string txt = (sd0 == 0 ? "上#" : "下#") + IntegerToString(r) + " " + DoubleToString(MathRound(bs * 100), 0) + "% "
                       + DoubleToString(kB[bz], _Digits) + "-" + DoubleToString(kT[bz], _Digits);
+         if(g_entryBoxes!="") g_entryBoxes+=";";
+         g_entryBoxes+=(sd0==0 ? "upper" : "lower")+IntegerToString(r)+","+DoubleToString(kB[bz],_Digits)+","+DoubleToString(kT[bz],_Digits)+","+DoubleToString(bs*100,2);
          DrawBox(kTime[bz], kT[bz], kB[bz], col, tr, txt, prov, false);
         }
      }
@@ -729,6 +741,9 @@ void ResetAll()
 #include "DragRouter_MT5.mqh"
 #include "PlanEntryInput_MT5.mqh"
 #include "TickSpeedOverlay_MT5.mqh"
+#include "SpeedCalibration_MT5.mqh"
+#include "ManualExecution_MT5.mqh"
+#include "ManualSend_MT5.mqh"
 
 int OnInit()
   {
@@ -747,27 +762,35 @@ int OnInit()
    g_trade.SetExpertMagicNumber(InpMagic);
    g_trade.SetTypeFillingBySymbol(_Symbol);
    ResetAll();
+   ArrayResize(g_manualExec,0);
+   if(g_manualSend.account!=AccountInfoInteger(ACCOUNT_LOGIN))
+     { ZeroMemory(g_manualSend); g_manualSendReadyAt=0; }
    DayLoadResearch(DayIsNas());
    LocalLoadResearch(DayIsNas());
    if(TN_Enable && !InpBacktestMode)
       TN_Init();
+   else if(!MQLInfoInteger(MQL_TESTER))
+      EventSetTimer(1);
    if((InpChartSwitch || InpFixedRisk || InpDragLines) && !MQLInfoInteger(MQL_TESTER))
      {
       g_kbCtrlWas = (bool)ChartGetInteger(0, CHART_KEYBOARD_CONTROL);
       ChartSetInteger(0, CHART_KEYBOARD_CONTROL, false);
      }
    SpeedOverlayInit();
+   SpeedCalClose();
    LiveDragInit();
    bool reopenPlan=false;
    PlanStateRestore(reopenPlan);
    if(!InpBacktestMode && InpFixedRisk && reopenPlan) PlanOpen(); else PlanRefresh();
    ShowRR();
+   ManualSendStatus();
    return INIT_SUCCEEDED;
   }
 
 void OnDeinit(const int reason)
   {
    LocalDeinit();
+   SpeedCalClose();
    PlanStateSave(reason);
    PlanCancel();
    LiveDragDeinit();
@@ -776,6 +799,8 @@ void OnDeinit(const int reason)
       ChartSetInteger(0, CHART_KEYBOARD_CONTROL, g_kbCtrlWas);
    if(TN_Enable && !InpBacktestMode)
       TN_Deinit();
+   else
+      EventKillTimer();
    if(!MQLInfoInteger(MQL_TESTER))
       ObjectsDeleteAll(0, PFX);
    Comment("");
@@ -966,15 +991,17 @@ void Nudge(int dir)
 
 // Tick pts/s = |price change since previous tick| / seconds since previous tick (min 1 ms)
 double g_lastPx = 0;
+double g_lastSpeed=EMPTY_VALUE;
 int    g_lastDir = 0;   // +1 last tick went up, -1 down
 long   g_lastMsc = 0;
 
 void UpdateSpeed()
   {
-   SpeedOverlayEnsure();
    MqlTick tk;
    if(!SymbolInfoTick(_Symbol, tk))
       return;
+   long utcSecond=SpeedCalUtcSecond();
+   if(InpSpeedShow) SpeedOverlayEnsure();
    double px = tk.bid;
    if(g_lastMsc == 0 || tk.time_msc != g_lastMsc)
      {
@@ -987,9 +1014,12 @@ void UpdateSpeed()
          double sec = MathMax((tk.time_msc - g_lastMsc) / 1000.0, 0.001);
          v = pts / sec;
         }
+      if(has) SpeedCalRecord(v,utcSecond);
+      SpeedCalTick(tk,g_lastPx,g_lastMsc,v,has,utcSecond);
+      if(has) g_lastSpeed=v;
       g_lastPx = px;
       g_lastMsc = tk.time_msc;
-      if(!has || (MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
+      if(!has || !InpSpeedShow || (MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
          return;
       int direction=g_lastDir;
       int highlight=SpeedHighlightDirection(v,InpSpeedThr,direction);
@@ -1023,6 +1053,7 @@ void UpdateSpeed()
       ObjectSetString(0, nm, OBJPROP_TEXT, txt);
       ObjectSetInteger(0, nm, OBJPROP_COLOR, highlight!=0 ? SpeedDirectionColor(direction) : (color)ChartGetInteger(0,CHART_COLOR_FOREGROUND));
      }
+   else SpeedCalTick(tk,g_lastPx,g_lastMsc,0,false,utcSecond);
   }
 
 // ---------- DAY STATE / DAY RISK (port of the OBTR dashboard rows "DAY" and "DAY RISK") ----------
@@ -1420,8 +1451,12 @@ void DayDraw()
 
 void OnTick()
   {
-   if(InpLocalShow && InpDayShow && !(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
-      LocalTick();
+   ManualSendPoll();
+   if(InpSpeedShow || (!MQLInfoInteger(MQL_TESTER) && (InpSpeedCalibration || (TN_Enable && !InpBacktestMode))))
+      UpdateSpeed();
+   if(((InpLocalShow && InpDayShow) || (TN_Enable && !InpBacktestMode)) && !(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
+      LocalTick(InpLocalShow && InpDayShow);
+   ManualExecPoll();
    CaptureInitialRisks(); // before breakeven or partial exits
    AutoBreakeven();
    PartialTakeProfit();
@@ -1432,8 +1467,6 @@ void OnTick()
    ShowRR();
    if(InpDragLines)
       SyncLines();
-   if(InpSpeedShow)
-      UpdateSpeed();
    RefreshChartDrawings();
   }
 
@@ -1489,7 +1522,7 @@ void RefreshChartDrawings()
    PlanRefresh();
    ExtendList(g_all);
    ExtendList(g_prov);
-   Comment("Mamba v9.33 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
+   Comment("Mamba v9.35 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
    ChartRedraw();
   }
 //+------------------------------------------------------------------+
@@ -1497,12 +1530,17 @@ void RefreshChartDrawings()
 // ---------- manual keys (keyboard events also work in the strategy tester visual mode) ----------
 void ManualOpen(bool buy)
   {
+   if(g_manualSend.active || GetTickCount64()<g_manualSendReadyAt)
+     { ManualSendStatus(); return; }
    DayUpdate();
    MqlTick quote;
    if(!SymbolInfoTick(_Symbol,quote) || quote.bid<=0 || quote.ask<=0)
      { GuardMessage("無有效報價，未下單",clrTomato); return; }
    double px=buy ? quote.ask : quote.bid;
    bool fixedRisk=InpFixedRisk && !InpBacktestMode;
+   bool follow=fixedRisk && InpPlanSLMode==PLAN_SL_FILL_DISTANCE;
+   int side=buy ? 0 : 1;
+   double planDistance=0;
    double sl=0,tp=0,lots=InpBacktestMode ? InpBacktestLots : InpManLots,loss=0;
    if(InpBacktestMode)
      {
@@ -1518,7 +1556,15 @@ void ManualOpen(bool buy)
    if(fixedRisk)
      {
       PlanEnsure();
-      sl=TradePrice(g_planStops[buy ? 0 : 1]);
+      sl=TradePrice(g_planStops[side]);
+      planDistance=buy ? g_planEntries[side]-sl : sl-g_planEntries[side];
+      if(follow)
+        {
+         double tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+         if(tick<=0) tick=_Point;
+         sl=g_planEntries[side]>0 && g_planStops[side]>0 ? ManualDistanceStop(buy,px,planDistance,tick,_Digits) : 0;
+         if(sl<=0) { GuardMessage("未下單：規劃停損距離無效",clrTomato); return; }
+        }
       if(!RiskLots(buy,px,sl,g_planRisk,lots,loss,why))
         { GuardMessage("未下單："+why,clrTomato); return; }
      }
@@ -1548,21 +1594,18 @@ void ManualOpen(bool buy)
       return;
      }
    if(!GuardAllow(buy)) return;
-   CTrade t;
-   t.SetExpertMagicNumber(InpMagic+1);
-   t.SetTypeFillingBySymbol(_Symbol);
-   bool sent=buy ? t.Buy(lots,_Symbol,0,sl,tp,"MambaManual") : t.Sell(lots,_Symbol,0,sl,tp,"MambaManual");
-   uint code=t.ResultRetcode();
-   if(!sent || (code!=TRADE_RETCODE_DONE && code!=TRADE_RETCODE_DONE_PARTIAL && code!=TRADE_RETCODE_PLACED))
-      GuardMessage("下單失敗："+t.ResultRetcodeDescription(),clrTomato);
-   else
-     {
-      GuardMessage("已送出 "+(buy ? "BUY " : "SELL ")+DoubleToString(lots,fixedRisk ? 0 : 4)+" lots",clrSpringGreen);
-      if(code==TRADE_RETCODE_DONE || code==TRADE_RETCODE_DONE_PARTIAL) PlanCancel();
-      ShowRR();
-      if(InpDragLines) SyncLines();
-     }
-   ChartRedraw();
+   ManualExecution execution;
+   ZeroMemory(execution);
+   execution.buy=buy; execution.follow=follow; execution.distance=planDistance; execution.pipSize=PlanPipSize();
+   execution.planEntry=fixedRisk ? g_planEntries[side] : 0;
+   execution.planSL=fixedRisk ? g_planStops[side] : 0;
+   execution.planTP=fixedRisk ? PlanTarget(side) : 0;
+   execution.bid=quote.bid; execution.ask=quote.ask; execution.reference=px;
+   execution.requestedSL=sl; execution.requestedTP=tp; execution.lots=lots;
+   execution.mode=follow ? "fill_distance" : (fixedRisk ? "fixed_plan_sl" : "manual_distance");
+   execution.status="awaiting_fill";
+   if(TN_Enable && !InpBacktestMode) execution.context=TN_ContextV6("order_snapshot",TimeCurrent(),true);
+   ManualSendStart(execution);
   }
 
 void ManualBreakeven()
@@ -1986,6 +2029,7 @@ void ResetChartView()
    ArrayResize(g_all,0); ArrayResize(g_prov,0);
    ArrayResize(g_lvN,0); ArrayResize(g_lvV,0); ArrayResize(g_lvP,0);
    g_doneDay=-1; g_lastProc=-1; g_lastBarTime=0; g_lastProcT=0; g_live=false;
+   g_entryBoxes=""; g_entryBoxMode=""; g_entryBoxAt=0;
    PlanResetDefaults();
    g_dragOwner=0; g_dragButtonHeld=false; g_liveLeftDown=false;
    g_selKind=1;
@@ -1999,6 +2043,7 @@ void ResetChartView()
    if(InpLocalShow && InpDayShow) LocalDraw();
    MarkActive();
    GuardMessage("已清空繪圖並重設規劃",clrSpringGreen);
+   ManualSendStatus();
    ChartRedraw();
   }
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
@@ -2026,7 +2071,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(g_liveDragging) LiveDragCancel();
 
    if(!InpKeys)
-      return;
+     { if(key=='P' && !isRepeat) GuardMessage("P 未啟用：請先開啟鍵盤操作",clrTomato); return; }
    if(InpChartSwitch && (key == 37 || key == 39))
      {
       if(!isRepeat)
@@ -2057,16 +2102,21 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
 void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &request,const MqlTradeResult &result)
   {
+   ManualSendTransaction(trans,request,result);
    if(trans.type!=TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(trans.deal)) return;
    if(HistoryDealGetString(trans.deal,DEAL_SYMBOL)!=_Symbol) return;
    long magic=HistoryDealGetInteger(trans.deal,DEAL_MAGIC);
    long entry=HistoryDealGetInteger(trans.deal,DEAL_ENTRY);
+   if(magic==InpMagic+1 && entry==DEAL_ENTRY_IN)
+      ManualExecDeal(trans.deal,(ulong)HistoryDealGetInteger(trans.deal,DEAL_ORDER),
+                     (ulong)HistoryDealGetInteger(trans.deal,DEAL_POSITION_ID),HistoryDealGetInteger(trans.deal,DEAL_TIME_MSC));
    if((magic==InpMagic || magic==InpMagic+1) && (entry==DEAL_ENTRY_IN || entry==DEAL_ENTRY_INOUT))
       PlanCancel();
   }
 
 void OnTimer()
   {
+   ManualSendPoll();
    if(TN_Enable && !InpBacktestMode)
       TN_Scan();
   }
@@ -2082,9 +2132,10 @@ void ResetLateState()
    ArrayInitialize(g_planEntries,0); ArrayInitialize(g_planStops,0);
    ArrayInitialize(g_planTP,0); ArrayInitialize(g_planTPCustom,false);
    ArrayInitialize(g_planSeedTop,0); ArrayInitialize(g_planSeedBot,0);
+   g_entryBoxes=""; g_entryBoxMode=""; g_entryBoxAt=0;
    ArrayInitialize(g_planTouched,false); ArrayInitialize(g_planGroup,false);
    g_dragOwner=0; g_dragButtonHeld=false; g_liveDragging=false; g_liveLeftDown=false; g_planLeftDown=false;
-   g_lastMsc=0; g_lastPx=0; g_lastDir=0;
+   g_lastMsc=0; g_lastPx=0; g_lastDir=0; g_lastSpeed=EMPTY_VALUE;
    DayConfirmReset();
    g_dayDoneKey = 0;
    g_dayState = "PENDING";

@@ -10,17 +10,21 @@ using System;
 public static class PlanResetProbe {
  struct MqlTick { public double bid,ask; }
  const string _Symbol="TEST";
+ const int _Period=5;
  const int SYMBOL_TRADE_TICK_SIZE=0;
  const double _Point=0.01;
  public static double[] g_planEntries=new double[2],g_planStops=new double[2],g_planTP=new double[2],g_planSeedTop=new double[2],g_planSeedBot=new double[2];
  public static bool[] g_planTPCustom=new bool[2],g_planTouched=new bool[2],g_planGroup=new bool[2];
  public static bool g_planMode=false,g_planBuy=true,g_isNas=false,g_planLeftDown=false;
+ public static bool HaveQuote=true;
+ public static double LastClose=1000;
  public static int g_planSelected=1;
  public static string g_planMouseObject="";
  public static double g_planEntry=0,g_planSL=0,g_planRisk=0,InpRiskMoney=300,InpManSL=50;
  static void ArrayInitialize(double[] a,double v){for(int i=0;i<a.Length;i++)a[i]=v;}
  static void ArrayInitialize(bool[] a,bool v){for(int i=0;i<a.Length;i++)a[i]=v;}
- static bool SymbolInfoTick(string s,out MqlTick q){q=new MqlTick{ask=1000.2,bid=1000};return true;}
+ static bool SymbolInfoTick(string s,out MqlTick q){q=new MqlTick{ask=1000.2,bid=1000};return HaveQuote;}
+ static double iClose(string s,int period,int shift){return LastClose;}
  static double SymbolInfoDouble(string s,int f){return 0.01;}
  static double TradePrice(double v){return Math.Round(v,2);}
 '@
@@ -47,6 +51,14 @@ if([PlanResetProbe]::g_planEntries[0] -ne 1100 -or [PlanResetProbe]::g_planEntri
 [PlanResetProbe]::g_planSeedBot=[double[]]@(0,0)
 [PlanResetProbe]::PlanEnsure()
 if([PlanResetProbe]::g_planEntries[0] -le [PlanResetProbe]::g_planEntries[1]){throw 'Fallback BUY not above SELL'}
+[PlanResetProbe]::HaveQuote=$false
+[PlanResetProbe]::PlanResetDefaults()
+[PlanResetProbe]::PlanEnsure()
+if([PlanResetProbe]::g_planEntries[0] -ne 1025 -or [PlanResetProbe]::g_planEntries[1] -ne 975){throw 'P cannot seed from the last bar before quotes resume'}
+[PlanResetProbe]::PlanResetDefaults()
+[PlanResetProbe]::LastClose=0
+[PlanResetProbe]::PlanEnsure()
+if([PlanResetProbe]::g_planEntries[0] -ne 0 -or [PlanResetProbe]::g_planEntries[1] -ne 0){throw 'P invented a price without a quote or bar'}
 $reset=[regex]::Match($ea,'(?s)void ResetChartView\(\).*?(?=\r?\nvoid OnChartEvent)').Value
 $draw=[regex]::Match($ea,'(?s)void RefreshChartDrawings\(\).*?(?=\r?\n//\+)').Value
 foreach($fn in @($reset,$draw)) {

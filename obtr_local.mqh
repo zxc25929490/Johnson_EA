@@ -327,7 +327,7 @@ void LocalDraw()
   }
 
 // called on every tick: processes the completed seconds of today's 09:28:30 .. 10:00:15 ET window
-void LocalTick()
+void LocalTick(bool draw=true)
   {
    if(ArraySize(g_lcCoef) != 62)
       return;
@@ -337,7 +337,7 @@ void LocalTick()
    TimeToStruct(nowET, t);
    if(t.day_of_week == 0 || t.day_of_week == 6)
      {
-      LocalDraw();
+      if(draw) LocalDraw();
       return;
      }
    int key = t.year * 10000 + t.mon * 100 + t.day;
@@ -385,7 +385,7 @@ void LocalTick()
          g_lcLastSec = to;
         }
      }
-   LocalDraw();
+   if(draw) LocalDraw();
   }
 
 // re-init (F7 / timeframe change): today is replayed from the start of the window

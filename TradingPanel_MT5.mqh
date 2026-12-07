@@ -235,7 +235,10 @@ void PlanDiagram(int i,bool active)
 
 void PlanOpen()
   {
-   if(InpBacktestMode) return;
+   if(InpBacktestMode || !InpFixedRisk) return;
+   PlanEnsure();
+   if(g_planEntries[0]<=0 || g_planEntries[1]<=0)
+     { GuardMessage("P 暫無報價與 K 棒資料，請等圖表載入",clrTomato); return; }
    if(!g_planMouseOwned)
      {
       g_planSavedMouseMove=(bool)ChartGetInteger(0,CHART_EVENT_MOUSE_MOVE);
@@ -245,7 +248,6 @@ void PlanOpen()
    g_planLeftDown=false;
    // Finish layout and both defaults before accepting the first input.
    ChartRedraw();
-   PlanEnsure();
    PlanFreezeDefaults();
    // Pixel-based previews do not need to change chart scale or right margin.
    // Keep the user's viewport identical through P, B/S completion and cancellation.
@@ -325,7 +327,10 @@ void PlanApplyDefault(int side,double entry,double stop,bool refresh)
 void PlanEnsure()
   {
    MqlTick quote;
-   if(!SymbolInfoTick(_Symbol,quote) || quote.ask<=0 || quote.bid<=0) return;
+   // A preview can be built before quotes resume. Market orders still require a live quote.
+   bool haveQuote=SymbolInfoTick(_Symbol,quote) && quote.ask>0 && quote.bid>0;
+   double fallback=haveQuote ? 0 : iClose(_Symbol,_Period,0);
+   double ask=haveQuote ? quote.ask : fallback, bid=haveQuote ? quote.bid : fallback;
    double dist=InpManSL>0 ? InpManSL : (g_isNas ? 20 : 50);
    double tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
    if(tick<=0) tick=_Point;
@@ -336,10 +341,12 @@ void PlanEnsure()
                           i==0 ? g_planSeedBot[i]-tick : g_planSeedTop[i]+tick,!g_planMode);
       else
         {
-         double entry=i==0 ? quote.ask+dist/2.0 : quote.bid-dist/2.0;
+         if(ask<=0 || bid<=0) continue;
+         double entry=i==0 ? ask+dist/2.0 : bid-dist/2.0;
          PlanApplyDefault(i,entry,entry+(i==0 ? -dist : dist),!g_planMode);
         }
-     }   int active=g_planBuy ? 0 : 1;
+     }
+   int active=g_planBuy ? 0 : 1;
    g_planEntry=g_planEntries[active];
    g_planSL=g_planStops[active];
    g_planRisk=InpRiskMoney;
@@ -406,39 +413,29 @@ bool PlanMouseHit(int x,int y,int &side,int &part)
    int total=(int)MathMax(120,MathMin(300,width*0.30));
    int x1=(int)width-65-total,x2=x1+total;
    if(x<x1-10 || x>x2+10) return false;
-   datetime time=iTime(_Symbol,_Period,0);
-   if(time<=0) return false;
    int active=g_planBuy ? 0 : 1;
-   // Lines on either side take precedence over filled bodies; active side wins overlap ties.
+   int nearest=11,body=-1;
+   // Compare both sides before falling back to a filled body.
    for(int k=0;k<2;k++)
-      for(int pass=0;pass<2;pass++)
+     {
+      int i=k==0 ? active : 1-active;
+      int enY,slY,targetY;
+      if(!PlanPriceY(g_planEntries[i],enY) || !PlanPriceY(g_planStops[i],slY)) continue;
+      int enDist=(int)MathAbs(y-enY),slDist=(int)MathAbs(y-slY);
+      int distance=MathMin(enDist,slDist),line=enDist<=slDist ? 0 : 1;
+      int top=MathMin(enY,slY),bottom=MathMax(enY,slY);
+      double target=PlanTarget(i);
+      if(target>0 && PlanPriceY(target,targetY))
         {
-         int i=k==0 ? active : 1-active;
-         int ignored,enY,slY,targetY;
-         if(!ChartTimePriceToXY(0,0,time,g_planEntries[i],ignored,enY) ||
-            !ChartTimePriceToXY(0,0,time,g_planStops[i],ignored,slY)) continue;
-         if(pass==0)
-           {
-            int enDist=(int)MathAbs(y-enY),slDist=(int)MathAbs(y-slY);
-            double target=PlanTarget(i);
-            int tpDist=1000000;
-            if(target>0 && ChartTimePriceToXY(0,0,time,target,ignored,targetY)) tpDist=(int)MathAbs(y-targetY);
-            if(tpDist<=10 && tpDist<MathMin(enDist,slDist)) { side=i; part=3; return true; }
-            if(MathMin(enDist,slDist)<=10)
-              { side=i; part=enDist<=slDist ? 0 : 1; return true; }
-           }
-         else
-           {
-            int top=MathMin(enY,slY),bottom=MathMax(enY,slY);
-            double rr=InpPTP ? InpTP3_R : InpManRR;
-            bool valid=i==0 ? g_planStops[i]<g_planEntries[i] : g_planStops[i]>g_planEntries[i];
-            double target=PlanTarget(i);
-            if(target>0 && ChartTimePriceToXY(0,0,time,target,ignored,targetY))
-              { top=MathMin(top,targetY); bottom=MathMax(bottom,targetY); }
-            if(y>=top && y<=bottom && x>=x1 && x<=x2)
-              { side=i; part=2; return true; }
-           }
+         int tpDist=(int)MathAbs(y-targetY);
+         if(tpDist<distance) { distance=tpDist; line=3; }
+         top=MathMin(top,targetY); bottom=MathMax(bottom,targetY);
         }
+      if(distance<nearest) { nearest=distance; side=i; part=line; }
+      if(body<0 && y>=top && y<=bottom && x>=x1 && x<=x2) body=i;
+     }
+   if(nearest<=10) return true;
+   if(body>=0) { side=body; part=2; return true; }
    return false;
   }
 
@@ -524,7 +521,12 @@ bool PlanEvent(int id,const long &lparam,const double &dparam,const string &name
   }
 bool PlanKey(int key,bool repeat)
   {
-   if(InpBacktestMode || !InpFixedRisk) return false;
+   if(InpBacktestMode || !InpFixedRisk)
+     {
+      if(key!='P') return false;
+      if(!repeat) GuardMessage(InpBacktestMode ? "回測模式已停用 P" : "請先開啟固定資金風險才能使用 P",clrTomato);
+      return true;
+     }
    if(key=='P')
      {
       if(!repeat)

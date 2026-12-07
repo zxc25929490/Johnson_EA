@@ -1,0 +1,67 @@
+//@version=6
+indicator("CAPITALCOM Tick pts/s Calibration", overlay=true, max_labels_count=1)
+pointSize = input.float(1.0, "Point Size", minval=0.000001, step=0.1)
+threshold = input.float(10.0, "Reference Threshold (pts/s)", minval=0.0, step=0.1)
+recording = input.bool(false, "Record calibration to Pine Logs")
+recordTicks = input.bool(true, "Include each realtime update")
+labelOffset = input.int(1, "Label Offset Bars", minval=0, maxval=20)
+
+allowed = syminfo.tickerid == "CAPITALCOM:US30" or syminfo.tickerid == "CAPITALCOM:NAS100"
+if barstate.isfirst and not allowed
+    runtime.error("Use CAPITALCOM:US30 or CAPITALCOM:NAS100.")
+
+// Same varip / close / timenow formula as the user's original Tick pts/s.
+varip float lastPrice = na
+varip int lastTime = na
+tickPts = na(lastPrice) ? na : math.abs(close - lastPrice) / pointSize
+tickSeconds = na(lastTime) ? na : math.max((timenow - lastTime) / 1000.0, 0.001)
+speed = na(tickPts) or na(tickSeconds) ? na : tickPts / tickSeconds
+
+varip int bucket = na
+varip int updates = 0
+varip float peak = 0.0
+varip bool ready = false
+varip int sequence = 0
+varip string ticks = ""
+
+writeTickChunk(int second, string samples) =>
+    log.info("SCALTICKS|TV|" + syminfo.tickerid + "|" + str.tostring(second, "#") + "|" + str.tostring(pointSize, "#.########") + "|" + samples)
+
+if barstate.isrealtime
+    if recording
+        second = int(math.floor(timenow / 1000.0))
+        if na(bucket) or second != bucket
+            if ready and updates > 0 and second > bucket
+                payload = "SCAL|TV|" + syminfo.tickerid + "|" + syminfo.tickerid + "|LIVE|" + str.tostring(bucket, "#") + "|" + str.tostring(pointSize, "#.########") + "|" + str.tostring(updates, "#") + "|" + str.tostring(peak, "#.########") + "|TradingView"
+                log.info(payload + (ticks == "" ? "" : "|TICKS|" + ticks))
+            else if ticks != ""
+                writeTickChunk(bucket, ticks)
+            ready := not na(bucket) and second > bucket
+            bucket := second
+            updates := 0
+            peak := 0.0
+            ticks := ""
+        if not na(speed)
+            peak := math.max(peak, speed)
+            updates += 1
+        if recordTicks
+            sequence += 1
+            // Keep a bounded batch so a burst cannot create an oversized log message.
+            sample = str.tostring(sequence, "#") + "," + str.tostring(timenow, "#") + "," + str.tostring(close, "#.########") + "," + (na(lastPrice) ? "" : str.tostring(close - lastPrice, "#.########")) + "," + (na(lastTime) ? "" : str.tostring(timenow - lastTime, "#")) + "," + (na(speed) ? "" : str.tostring(speed, "#.########"))
+            if str.length(ticks) + str.length(sample) > 1800
+                writeTickChunk(bucket, ticks)
+                ticks := ""
+            ticks := ticks == "" ? sample : ticks + ";" + sample
+    lastPrice := close
+    lastTime := timenow
+
+var label mainLabel = na
+if barstate.islast
+    if na(mainLabel)
+        mainLabel := label.new(bar_index, close, "", style=label.style_label_left, size=size.normal)
+    hot = not na(speed) and speed >= threshold
+    label.set_xy(mainLabel, bar_index + labelOffset, close)
+    label.set_text(mainLabel, "Tick pts/s\n" + (na(speed) ? "N/A" : str.tostring(speed, "#.##")) + (recording ? "\nCAL REC" : ""))
+    label.set_color(mainLabel, hot ? color.orange : color.black)
+    label.set_textcolor(mainLabel, hot ? color.black : color.white)
+plot(speed, "Tick pts/s", display=display.data_window)

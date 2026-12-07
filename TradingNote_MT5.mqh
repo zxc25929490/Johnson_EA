@@ -1,14 +1,14 @@
 ﻿//+------------------------------------------------------------------+
-//| TradingNote MT5 Journal v5 (entry OBTR snapshot).  |
+//| TradingNote MT5 Journal v6 (DAY, LOCAL, zones and execution).    |
 //| Tracks every open position (MFE/MAE, R milestones, SL/TP changes, |
 //| spread, context) and appends one TSV row per closed position.    |
-//| v5: 95 columns, including entry-time OBTR context; source = MT5.       |
+//| v6 appends 33 fields to the original 95; source = MT5.           |
 //+------------------------------------------------------------------+
 input group "TradingNote Journal 交易日誌"
 input bool            TN_Enable              = true;                                   // 啟用 TradingNote 交易紀錄
-input string          TN_JournalFileName     = "TradingNote_MT5_Journal_v5.tsv";       // 日誌檔名 (MQL5\Files)
-input string          TN_StateFileName       = "TradingNote_MT5_OpenState_v5.tsv";     // 持倉狀態檔名
-input string          TN_ExportedFileName    = "TradingNote_MT5_ExportedTickets_v5.txt"; // 已匯出單號檔名
+input string          TN_JournalFileName     = "TradingNote_MT5_Journal_v6.tsv";       // 日誌檔名 (MQL5\Files)
+input string          TN_StateFileName       = "TradingNote_MT5_OpenState_v6.tsv";     // 預設持倉狀態按商品分檔
+input string          TN_ExportedFileName    = "TradingNote_MT5_ExportedTickets_v6.txt"; // 已匯出單號檔名
 input int             TN_TimerSeconds        = 1;                                      // 掃描間隔 (秒)
 input long            TN_MagicFilter         = -1;                                     // 只記錄此 Magic (-1 = 全部手動及 EA 單)
 input ENUM_TIMEFRAMES TN_AnalysisTimeframe   = PERIOD_H1;                              // 盤勢分析週期
@@ -93,6 +93,8 @@ struct TNTracker
    string            obtrValidation;
    datetime          obtrCapturedAt;
    string            obtrCaptureQuality;
+   string            v6Context;
+   string            v6Execution;
    int               ctxTries;      // >0 = entry context not complete yet, retries left (not saved)
   };
 
@@ -107,11 +109,18 @@ int    tnHFast[], tnHSlow[], tnHAdx[], tnHAtr[];
 
 // Existing chart inputs can retain the old default filenames across recompiles.
 string TN_JournalPath()
-  { return TN_JournalFileName=="TradingNote_MT5_Journal_v4.tsv" ? "TradingNote_MT5_Journal_v5.tsv" : TN_JournalFileName; }
+  { return TN_JournalFileName=="TradingNote_MT5_Journal_v4.tsv" || TN_JournalFileName=="TradingNote_MT5_Journal_v5.tsv" ? "TradingNote_MT5_Journal_v6.tsv" : TN_JournalFileName; }
+bool TN_DefaultStatePath()
+  { return TN_StateFileName=="TradingNote_MT5_OpenState_v4.tsv" || TN_StateFileName=="TradingNote_MT5_OpenState_v5.tsv" || TN_StateFileName=="TradingNote_MT5_OpenState_v6.tsv"; }
 string TN_StatePath()
-  { return TN_StateFileName=="TradingNote_MT5_OpenState_v4.tsv" ? "TradingNote_MT5_OpenState_v5.tsv" : TN_StateFileName; }
+  {
+   if(!TN_DefaultStatePath()) return TN_StateFileName;
+   string symbol=_Symbol;
+   StringReplace(symbol,"/","_"); StringReplace(symbol,"\\","_"); StringReplace(symbol,":","_");
+   return "TradingNote_MT5_OpenState_v6_"+symbol+".tsv";
+  }
 string TN_ExportedPath()
-  { return TN_ExportedFileName=="TradingNote_MT5_ExportedTickets_v4.txt" ? "TradingNote_MT5_ExportedTickets_v5.txt" : TN_ExportedFileName; }
+  { return TN_ExportedFileName=="TradingNote_MT5_ExportedTickets_v4.txt" || TN_ExportedFileName=="TradingNote_MT5_ExportedTickets_v5.txt" ? "TradingNote_MT5_ExportedTickets_v6.txt" : TN_ExportedFileName; }
 // ---------- helpers ----------
 string TN_Clean(string value)
   {
@@ -405,13 +414,18 @@ void TN_LoadExportedFile(string filename)
 void TN_LoadExported()
   {
    ArrayResize(tnExported,0);
-   if(TN_ExportedPath()=="TradingNote_MT5_ExportedTickets_v5.txt")
+   if(TN_ExportedPath()=="TradingNote_MT5_ExportedTickets_v6.txt")
+     {
       TN_LoadExportedFile("TradingNote_MT5_ExportedTickets_v4.txt");
+      TN_LoadExportedFile("TradingNote_MT5_ExportedTickets_v5.txt");
+     }
    TN_LoadExportedFile(TN_ExportedPath());
   }
 
 bool TN_PassesFilter()
   {
+   // The matching chart owns this symbol's LOCAL/zones snapshot and tracker.
+   if(PositionGetString(POSITION_SYMBOL)!=_Symbol) return false;
    long type = PositionGetInteger(POSITION_TYPE);
    if(type != POSITION_TYPE_BUY && type != POSITION_TYPE_SELL)
       return false;
@@ -466,6 +480,8 @@ void TN_CaptureOBTR(TNTracker &t,bool migrated=false)
    string savedState=g_dayState;
    double savedPct=g_dayPct;
    bool savedTable=g_dayFromTbl;
+   int savedConfirmDay=g_lowConfirmDay,savedConfirmSide=g_lowConfirmSide;
+   ulong savedConfirmAt=g_lowConfirmAt;
    g_dayDoneKey=0;
    DayUpdate(t.openTime);
    t.obtrState=g_dayState;
@@ -475,6 +491,57 @@ void TN_CaptureOBTR(TNTracker &t,bool migrated=false)
    t.obtrSource=!valid ? (g_dayState=="PENDING" ? "pending_at_entry" : "unavailable_history") :
                 (g_dayFromTbl ? "research_table" : (t.obtrPhase=="FORWARD" && ArraySize(g_sLB)==60 && ArraySize(g_sLO)==60 ? "research_seed_broker_m1" : "broker_m1"));
    g_dayDoneKey=savedKey; g_dayState=savedState; g_dayPct=savedPct; g_dayFromTbl=savedTable;
+   g_lowConfirmDay=savedConfirmDay; g_lowConfirmSide=savedConfirmSide; g_lowConfirmAt=savedConfirmAt;
+  }
+
+#define TN_V6_CONTEXT_FIELDS 16
+#define TN_V6_EXEC_FIELDS 17
+string TN_V6Header()
+  {
+   return "entry_context_source\tcontext_captured_server_s\tlocal_state\tlocal_percentile\tlocal_residual\tlocal_slot_days\tlocal_history_days\tlocal_sample_server_s\tlocal_bar12\tlocal_overnight_vol\tsr_box_mode\tsr_snapshot_server_s\tsr_boxes\tentry_tick_pts_s\tentry_tick_direction\tentry_tick_quote_msc"
+          "\tsl_entry_mode\tplan_entry_price\tplan_sl_price\tplan_tp_price\tplan_sl_pips\tentry_quote_bid\tentry_quote_ask\tentry_reference_price\tsubmitted_sl_price\tsubmitted_tp_price\trequested_lots\tentry_order_id\tentry_fill_price\tentry_fill_msc\tentry_slippage_pips_adverse_positive\tpost_fill_sl\tpost_fill_sl_status";
+  }
+string TN_V6Join(string &values[])
+  {
+   string text=values[0];
+   for(int i=1;i<ArraySize(values);i++) text+="\t"+values[i];
+   return text;
+  }
+string TN_V6Blank(int columns,string first)
+  {
+   for(int i=1;i<columns;i++) first+="\t";
+   return first;
+  }
+string TN_V6Positive(double x,int digits=8)
+  { return x>0 ? TN_Num(x,digits) : ""; }
+
+string TN_ContextV6(string source,datetime entryTime,bool observed)
+  {
+   if(!observed) return TN_V6Blank(TN_V6_CONTEXT_FIELDS,source);
+   bool local=g_lcT>0 && g_lcT<=entryTime && entryTime-g_lcT<=120;
+   bool boxes=g_entryBoxAt>0 && g_entryBoxAt<=entryTime && DayKey(g_entryBoxAt)==DayKey(entryTime);
+   bool speed=g_lastSpeed!=EMPTY_VALUE && g_lastMsc>0 && g_lastMsc<((long)entryTime+1)*1000 && (long)entryTime*1000-g_lastMsc<5000;
+   MqlDateTime et;
+   TimeToStruct(SrvToET(entryTime),et);
+   bool dayData=g_lcDV && g_lcRowDay==et.year*10000+et.mon*100+et.day;
+   string values[]={source,IntegerToString(TimeCurrent()),local ? LocalGroup(g_lcPct) : "N/A",
+                    local ? TN_Num(g_lcPct,4) : "",local ? TN_Num(g_lcRes,8) : "",
+                    local ? IntegerToString(g_lcN) : "",local ? IntegerToString(g_lcRows) : "",
+                    local ? IntegerToString(g_lcT) : "",dayData ? TN_Num(g_lcB12,8) : "",dayData ? TN_Num(g_lcOvn,8) : "",
+                    boxes ? g_entryBoxMode : "",boxes ? IntegerToString(g_entryBoxAt) : "",boxes ? g_entryBoxes : "",
+                    speed ? TN_Num(g_lastSpeed,8) : "",speed ? IntegerToString(g_lastDir) : "",speed ? IntegerToString(g_lastMsc) : ""};
+   return TN_V6Join(values);
+  }
+
+string TN_ExecutionV6(ManualExecution &e)
+  {
+   double slip=e.fillPrice>0 && e.reference>0 && e.pipSize>0 ? (e.fillPrice-e.reference)*(e.buy ? 1.0 : -1.0)/e.pipSize : EMPTY_VALUE;
+   string values[]={e.mode,TN_V6Positive(e.planEntry),TN_V6Positive(e.planSL),TN_V6Positive(e.planTP),
+                    e.pipSize>0 ? TN_V6Positive(e.distance/e.pipSize,4) : "",TN_V6Positive(e.bid),TN_V6Positive(e.ask),
+                    TN_V6Positive(e.reference),TN_V6Positive(e.requestedSL),TN_V6Positive(e.requestedTP),TN_V6Positive(e.lots),
+                    (string)e.order,TN_V6Positive(e.fillPrice),e.fillMsc>0 ? IntegerToString(e.fillMsc) : "",
+                    TN_Num(slip,4),TN_V6Positive(e.finalSL),e.status};
+   return TN_V6Join(values);
   }
 // the currently selected position starts being tracked
 void TN_AddSelected()
@@ -548,11 +615,41 @@ void TN_AddSelected()
    t.openTradesAtEntry = TN_CountPositions("");
    t.sameSymbolTradesAtEntry = TN_CountPositions(t.symbol);
    TN_CaptureOBTR(t);
+   int execution=ManualExecForPosition((ulong)t.positionId);
+   t.v6Context=TN_ContextV6(t.trackingDelaySeconds<=2 ? "observed_near_entry" : "late_unavailable",t.openTime,t.trackingDelaySeconds<=2);
+   t.v6Execution=TN_V6Blank(TN_V6_EXEC_FIELDS,"unavailable_no_ea_quote");
+   if(execution>=0)
+     {
+      if(g_manualExec[execution].context!="") t.v6Context=g_manualExec[execution].context;
+      t.v6Execution=TN_ExecutionV6(g_manualExec[execution]);
+     }
 
    int count = ArraySize(tnTrackers);
    ArrayResize(tnTrackers, count + 1);
    tnTrackers[count] = t;
    Print("TradingNote: tracking ticket ", t.ticket, " ", t.symbol);
+  }
+
+void TN_SyncExecution(ulong ticket,ManualExecution &e)
+  {
+   if(!PositionSelectByTicket(ticket) || !TN_PassesFilter()) return;
+   int i=TN_Find((long)ticket);
+   if(i<0) { TN_AddSelected(); i=TN_Find((long)ticket); }
+   if(i<0 || !PositionSelectByTicket(ticket)) return;
+   if(e.context!="") tnTrackers[i].v6Context=e.context;
+   tnTrackers[i].v6Execution=TN_ExecutionV6(e);
+   // Treat the initial reanchor as part of entry, not as a later trader SL edit.
+   if(e.follow && (e.status=="reanchored_to_fill" || e.status=="distance_already_set") && tnTrackers[i].stopChangeCount==0)
+     {
+      tnTrackers[i].openPrice=e.fillPrice;
+      tnTrackers[i].lots=PositionGetDouble(POSITION_VOLUME);
+      tnTrackers[i].initialStop=e.finalSL; tnTrackers[i].lastStop=e.finalSL;
+      tnTrackers[i].initialRiskPrice=MathAbs(e.fillPrice-e.finalSL);
+      tnTrackers[i].initialRiskMoney=TN_MoneyForDistance(_Symbol,tnTrackers[i].lots,tnTrackers[i].initialRiskPrice);
+      tnTrackers[i].plannedRR=tnTrackers[i].initialRiskPrice>0 && tnTrackers[i].takeProfit>0 ? MathAbs(tnTrackers[i].takeProfit-e.fillPrice)/tnTrackers[i].initialRiskPrice : EMPTY_VALUE;
+      tnTrackers[i].riskPctEquity=tnTrackers[i].equityAtEntry>0 && tnTrackers[i].initialRiskMoney>0 ? tnTrackers[i].initialRiskMoney/tnTrackers[i].equityAtEntry*100 : EMPTY_VALUE;
+     }
+   TN_SaveState();
   }
 
 // the matching position must be selected
@@ -711,13 +808,14 @@ string TN_ExitReason(TNTracker &t, double closePrice, double exitSpreadPoints, d
 
 bool TN_AppendJournal(string line)
   {
-   int handle = FileOpen(TN_JournalPath(), FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   int handle = FileOpen(TN_JournalPath(), FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
    if(handle == INVALID_HANDLE)
      {
       Print("TradingNote: cannot open journal. Error ", GetLastError());
       return false;
      }
    string header = "record_version\tsource\taccount\tticket\tmagic\tdate\ttime\tclose_time\tsymbol\tdirection\tlots\tentry\tstop_loss\ttake_profit\texit_price\tinitial_risk_points\tinitial_risk_money\tgross_profit\tcommission\tswap\tnet_profit\tgross_r\tnet_r\tmfe_price\tmfe_r\tmae_price\tmae_r\texit_efficiency_pct\tentry_spread_points\texit_spread_points\tmax_spread_points\tspread_cost_estimate\texit_reason\texit_slippage_points\tregime\tvolatility\thtf_alignment\tsession\tbroker_utc_offset\tcomment\tcapture_quality\ttracking_started_at\ttracking_delay_seconds\tmonitored_seconds\tmonitoring_gap_seconds\tmonitoring_coverage_pct\tsample_count\tholding_seconds\tmfe_time\tmfe_seconds\tmae_time\tmae_seconds\tfirst_0_5r_seconds\tfirst_1r_seconds\tfirst_1_5r_seconds\tfirst_2r_seconds\tfirst_2_5r_seconds\tfirst_3r_seconds\tfirst_minus_0_5r_seconds\tfirst_minus_1r_seconds\tfinal_stop_loss\tfinal_take_profit\tstop_change_count\tfirst_stop_change_time\tbreakeven_time\ttake_profit_change_count\tfavorable_seconds\tadverse_seconds\tfavorable_time_pct\tplanned_rr\tmax_locked_r\tmax_risk_r\tmax_giveback_r\tsl_tighten_count\tsl_widen_count\tentry_atr_points\tentry_adx\tentry_ema_gap_points\tentry_previous_day_position_pct\tbalance_at_entry\tequity_at_entry\tfree_margin_at_entry\trisk_pct_equity\topen_trades_at_entry\tsame_symbol_trades_at_entry\tobtr_profile\tobtr_day_et\tobtr_state\tobtr_percentile\tobtr_day_risk\tobtr_source\tobtr_phase\tobtr_validation\tobtr_captured_at\tobtr_capture_quality";
+   header+="\t"+TN_V6Header();
    if(FileSize(handle)==0)
       FileWriteString(handle,header+"\r\n");
    else
@@ -725,7 +823,7 @@ bool TN_AppendJournal(string line)
       string existing=FileReadString(handle);
       if(existing!=header)
         {
-         Print("TradingNote: journal schema mismatch. Select a new v5 journal filename: ",TN_JournalPath());
+         Print("TradingNote: journal schema mismatch. Select a new v6 journal filename: ",TN_JournalPath());
          FileClose(handle);
          return false;
         }
@@ -826,7 +924,7 @@ bool TN_ExportClosed(int index)
 
    string v[];
    ArrayResize(v, 95);
-   v[0] = "5";
+   v[0] = "6";
    v[1] = "TradingNote MT5 EA";
    v[2] = IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN));
    v[3] = IntegerToString(ticket);
@@ -925,7 +1023,7 @@ bool TN_ExportClosed(int index)
    string line = v[0];
    for(int i = 1; i < ArraySize(v); i++)
       line += "\t" + v[i];
-   if(!TN_AppendJournal(line))
+   if(!TN_AppendJournal(line+"\t"+t.v6Context+"\t"+t.v6Execution))
       return false;
    TN_AddExported(ticket);
    Print("TradingNote: exported closed ticket ", ticket, " to ", TN_JournalPath());
@@ -948,7 +1046,7 @@ void TN_SaveState()
       Print("TradingNote: cannot save open-state file. Error ", GetLastError());
       return;
      }
-   FileWriteString(handle,"ticket\tposition_id\tsymbol\ttype\tlots\topen_time\topen_price\tinitial_stop\ttake_profit\trisk_price\trisk_money\tbest_exit\tworst_exit\ttracking_started\tlast_observed\tmfe_time\tmae_time\ttracking_delay\tmonitoring_gap\tmonitored_seconds\tfavorable_seconds\tadverse_seconds\tsample_count\tfirst_05r\tfirst_10r\tfirst_15r\tfirst_20r\tfirst_25r\tfirst_30r\tfirst_minus_05r\tfirst_minus_10r\tlast_stop\tlast_take_profit\tstop_change_count\ttake_profit_change_count\tfirst_stop_change_time\tbreakeven_time\tentry_spread\tmax_spread\tregime\tvolatility\thtf\tsession\tutc_offset\tcomment\tquality\tplanned_rr\tmax_locked_r\tmax_risk_r\tmax_giveback_r\tsl_tighten_count\tsl_widen_count\tentry_atr_points\tentry_adx\tentry_ema_gap_points\tentry_previous_day_position_pct\tbalance_at_entry\tequity_at_entry\tfree_margin_at_entry\trisk_pct_equity\topen_trades_at_entry\tsame_symbol_trades_at_entry\tobtr_profile\tobtr_day_et\tobtr_state\tobtr_percentile\tobtr_day_risk\tobtr_source\tobtr_phase\tobtr_validation\tobtr_captured_at\tobtr_capture_quality\r\n");
+   FileWriteString(handle,"ticket\tposition_id\tsymbol\ttype\tlots\topen_time\topen_price\tinitial_stop\ttake_profit\trisk_price\trisk_money\tbest_exit\tworst_exit\ttracking_started\tlast_observed\tmfe_time\tmae_time\ttracking_delay\tmonitoring_gap\tmonitored_seconds\tfavorable_seconds\tadverse_seconds\tsample_count\tfirst_05r\tfirst_10r\tfirst_15r\tfirst_20r\tfirst_25r\tfirst_30r\tfirst_minus_05r\tfirst_minus_10r\tlast_stop\tlast_take_profit\tstop_change_count\ttake_profit_change_count\tfirst_stop_change_time\tbreakeven_time\tentry_spread\tmax_spread\tregime\tvolatility\thtf\tsession\tutc_offset\tcomment\tquality\tplanned_rr\tmax_locked_r\tmax_risk_r\tmax_giveback_r\tsl_tighten_count\tsl_widen_count\tentry_atr_points\tentry_adx\tentry_ema_gap_points\tentry_previous_day_position_pct\tbalance_at_entry\tequity_at_entry\tfree_margin_at_entry\trisk_pct_equity\topen_trades_at_entry\tsame_symbol_trades_at_entry\tobtr_profile\tobtr_day_et\tobtr_state\tobtr_percentile\tobtr_day_risk\tobtr_source\tobtr_phase\tobtr_validation\tobtr_captured_at\tobtr_capture_quality\t"+TN_V6Header()+"\tstate_schema\r\n");
    for(int i = 0; i < ArraySize(tnTrackers); i++)
      {
       TNTracker t = tnTrackers[i];
@@ -1026,23 +1124,31 @@ void TN_SaveState()
          (string)(t.obtrCaptureQuality)};
       string row=values[0];
       for(int c=1;c<ArraySize(values);c++) row+="\t"+values[c];
-      FileWriteString(handle,row+"\r\n");
+      FileWriteString(handle,row+"\t"+t.v6Context+"\t"+t.v6Execution+"\t6\r\n");
      }
    FileClose(handle);
+  }
+
+string TN_ReadV6Fields(int handle,int columns)
+  {
+   string line=FileReadString(handle);
+   for(int i=1;i<columns;i++) line+="\t"+FileReadString(handle);
+   return line;
   }
 
 void TN_LoadState()
   {
    ArrayResize(tnTrackers, 0);
    string stateFile=TN_StatePath();
-   if(stateFile=="TradingNote_MT5_OpenState_v5.tsv" && !FileIsExist(stateFile)) stateFile="TradingNote_MT5_OpenState_v4.tsv";
+   if(TN_DefaultStatePath() && !FileIsExist(stateFile))
+      stateFile=FileIsExist("TradingNote_MT5_OpenState_v5.tsv") ? "TradingNote_MT5_OpenState_v5.tsv" : "TradingNote_MT5_OpenState_v4.tsv";
    int handle = FileOpen(stateFile, FILE_READ | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, '\t');
    if(handle == INVALID_HANDLE)
       return;
    int columns=0;
    if(!FileIsEnding(handle))
       do { FileReadString(handle); columns++; } while(!FileIsLineEnding(handle) && !FileIsEnding(handle));
-   if(columns!=62 && columns!=72)
+   if(columns!=62 && columns!=72 && columns!=72+TN_V6_CONTEXT_FIELDS+TN_V6_EXEC_FIELDS+1)
      { Print("TradingNote: unsupported open-state schema: ",columns); FileClose(handle); return; }
    while(!FileIsEnding(handle))
      {
@@ -1112,7 +1218,7 @@ void TN_LoadState()
       t.riskPctEquity = StringToDouble(FileReadString(handle));
       t.openTradesAtEntry = (int)StringToInteger(FileReadString(handle));
       t.sameSymbolTradesAtEntry = (int)StringToInteger(FileReadString(handle));
-      if(columns==72)
+      if(columns>=72)
         {
          t.obtrProfile=FileReadString(handle);
          t.obtrDayET=FileReadString(handle);
@@ -1126,6 +1232,17 @@ void TN_LoadState()
          t.obtrCaptureQuality=FileReadString(handle);
         }
       else TN_CaptureOBTR(t,true);
+      if(columns>72)
+        {
+         t.v6Context=TN_ReadV6Fields(handle,TN_V6_CONTEXT_FIELDS);
+         t.v6Execution=TN_ReadV6Fields(handle,TN_V6_EXEC_FIELDS);
+         if(FileReadString(handle)!="6") { Print("TradingNote: incomplete v6 state row"); break; }
+        }
+      else
+        {
+         t.v6Context=TN_V6Blank(TN_V6_CONTEXT_FIELDS,"legacy_no_v6");
+         t.v6Execution=TN_V6Blank(TN_V6_EXEC_FIELDS,"unavailable_no_ea_quote");
+        }
       int restartGap = t.lastObservedAt > 0 ? (int)MathMax(0, TimeCurrent() - t.lastObservedAt) : 0;
       if(restartGap > MathMax(5, TN_TimerSeconds * 3))
         {
@@ -1134,7 +1251,7 @@ void TN_LoadState()
         }
       t.lastObservedAt = TimeCurrent();
       t.ctxTries = 0;
-      if(t.ticket <= 0 || TN_WasExported(t.ticket))
+      if(t.ticket <= 0 || t.symbol!=_Symbol || TN_WasExported(t.ticket))
          continue;
       int count = ArraySize(tnTrackers);
       ArrayResize(tnTrackers, count + 1);
@@ -1162,7 +1279,7 @@ void TN_Scan()
          TN_AddSelected();
          index = TN_Find(ticket);
         }
-      if(index >= 0)
+      if(index >= 0 && PositionSelectByTicket((ulong)ticket))
         {
          TN_Update(index);
          if(tnTrackers[index].ctxTries > 0)
