@@ -1,4 +1,4 @@
-﻿# EA 9.35 / TradingNote MT5 Journal v6
+﻿# EA 9.37 / TradingNote MT5 Journal v6
 
 ## 鍵盤與規劃顯示
 
@@ -187,3 +187,23 @@ Experts 日誌記錄 [Mamba planner] 的 P-open / key-2 與每次鍵盤移動、
 - calibration/TradingView_Speed_Calibration.pine 以使用者提供的 close／timenow／varip 公式錄製 CAPITALCOM:US30 或 CAPITALCOM:NAS100 到 Pine Logs；calibration/calibrate_speed.py 用重疊 UTC 秒逐一比較 TV >=10 與 MT5 >候選閥值，按時間前 70% 擬合、後 30% 驗證，不足樣本或吻合度低時不推薦數字，也不自動改設定。
 - 目前沒有實際配對行情紀錄，尚無換算結果。回測僅能近似套用通過驗證的即時閥值，不能從歷史 K 棒還原 TV 的 timenow。詳細錄製、計算與限制見 calibration/README.md。
 - EA 9.34 編譯 0 errors / 0 warnings；全部 11 支 PowerShell 測試及 7 項 Python 校準測試通過。Python 使用合成資料；Pine 尚未在 TradingView 編譯或實機錄製，未下單或修改持倉。
+
+## 9.36 停損與 TP 以圖上 Bid 為準、單一 TP 預設
+
+- 新增 `InpSpreadStops`（預設 ON）。P 的線一律代表「圖上 Bid 要到這裡」：多單的 SL／TP 用 Bid 觸發，直接使用圖上價位；FILL_DISTANCE 改從 Bid 量規劃距離，不再從 Ask 成交價往下量。空單的 SL／TP 用 Ask 觸發，送單時自動加上當下點差，Bid 到線才出場。依 R 計算的 TP 也用圖上距離；自訂 TP 使用規劃價位，空單同樣加點差。
+- 例：US30 點差 2.1，規劃 50 點停損、3R。多單 Bid 52,000 → SL 51,950、TP 52,150；空單 Bid 52,000 → SL 52,052.1、TP 51,852.1。
+- 手數用實際送出的 SL 計算，風險金額不變（停損距離多一個點差，手數略少）。P 預覽的手數使用相同距離。成交後重新對齊 SL 時，規劃距離再加上送單時的點差，維持圖上空間。停損價依跳動向遠離現價取整，不會縮小圖上空間；現價已越過規劃停損時不下單。關閉 `InpSpreadStops` 恢復 9.35 行為。
+- 預設改為單一 TP：`InpPTP` 預設 OFF，`InpManRR` 預設 3（TP = 3R）；自動保本維持 1R（`InpBE`、`InpBE_R=1`）。保本以實際成交價與 SL 計算 1R。
+- 速度校準 `InpSpeedCalibration` 維持預設 OFF；其逐筆報價選項 `InpSpeedCalibrationTicks` 也改為預設 OFF。
+- 以上為輸入預設值；已保存的圖表參數或 .set 檔仍沿用原值，需在 EA 設定中確認。
+- 新增 tests/Test-SpreadStops.ps1（4,016 項：多空、兩種停損模式、自訂 TP、取整不縮小空間、越過停損拒絕、預覽與下單一致），Test-ManualExecution.ps1 新增點差對齊案例；全部 15 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 實際下單驗證。
+
+## 9.37 每日風控鎖
+
+- 新增 `InpDailyLock`（預設 ON）與 `InpDailyLockLosses`（預設 1）：當天虧損筆數到上限後，B / S 不再開新倉，直到券商伺服器換日。已開的持倉、保本、拖曳 SL／TP、全平都不受影響。
+- 「虧一筆」= 一個已完全平倉的部位，所有成交（含進場）的獲利＋隔夜利息＋手續費＋費用合計 < 0。保本後被點差掃出的小虧也算；分批獲利後保本出場若合計為正則不算；部分平倉中的部位要等全部平掉才判斷。
+- 整個帳戶一起算：所有商品、所有 Magic（含手機或一鍵下單）。例如 US100 虧一筆後，US30 圖表的 B / S 也會被擋。
+- 每次按 B / S 都從帳戶成交紀錄重新計算（往回 30 天找進場成交），重開 MT5、重新載入 EA、切換圖表都不會重置。讀不到成交紀錄時一律擋下。檢查在算手數與 LOW 確認之前，被鎖時不會跳出 LOW 二次確認。
+- 圖上 y=208 顯示「每日風控鎖：今天虧損 0 / 1 筆」；鎖定後改為紅字「🔒 每日風控鎖：今天已虧 N 筆，停止開新倉到伺服器換日」，按 B / S 會跳出 Alert。
+- 回測模式（`InpBacktestMode`）不套用。EA 只能擋自己的 B / S，無法阻止 MT5 本身的下單按鈕或手機下單。
+- 新增 tests/Test-DailyLock.ps1（25 項：平倉／部分平倉／未平倉、昨天平倉、隔日平倉、手續費、close-by、跨商品、亂序、接線位置與預設值）；全部 16 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 實際下單驗證。

@@ -75,8 +75,8 @@ public static class FillProbe {
    public uint ResultRetcode(){return Reject ? 10016 : TRADE_RETCODE_DONE;}
    public string ResultRetcodeDescription(){return "test rejection";}
  }
- public static ManualExecution Run(bool follow,double submitted){
-   var e=new ManualExecution{deal=1,order=7,buy=IsBuy,follow=follow,distance=5,pending=true,started=999,expectedSL=submitted};
+ public static ManualExecution Run(bool follow,double submitted,double offset=0){
+   var e=new ManualExecution{deal=1,order=7,buy=IsBuy,follow=follow,distance=5,stopOffset=offset,pending=true,started=999,expectedSL=submitted};
    ManualExecApply(e);
    return e;
  }
@@ -108,4 +108,12 @@ if(([FillProbe]::Run($true,105)).status -ne 'broker_distance_or_quote' -or [Fill
 [FillProbe]::Reject=$true
 $e=[FillProbe]::Run($true,105)
 if($e.status -ne 'modify_rejected_10016' -or $e.finalSL -ne 105 -or [FillProbe]::Stop -ne 105){throw 'Rejected retcode was treated as a changed SL'}
-Write-Output 'PASS: fill-relative BUY/SELL distance, tick rounding, exact ticket, TP preserved, legacy mode, foreign/deal race, freeze level and rejected modification.'
+[FillProbe]::Reject=$false
+# Spread-aware re-anchor: the spread at send is added to the planned distance on both sides.
+[FillProbe]::IsBuy=$true; [FillProbe]::Fill=101.5; [FillProbe]::Stop=95
+$e=[FillProbe]::Run($true,95,0.2)
+if($e.status -ne 'reanchored_to_fill' -or $e.finalSL -ne 96.3){throw "BUY spread offset re-anchor wrong: $($e.status) $($e.finalSL)"}
+[FillProbe]::IsBuy=$false; [FillProbe]::Fill=98.5; [FillProbe]::Stop=105
+$e=[FillProbe]::Run($true,105,0.2)
+if($e.status -ne 'reanchored_to_fill' -or $e.finalSL -ne 103.7){throw "SELL spread offset re-anchor wrong: $($e.status) $($e.finalSL)"}
+Write-Output 'PASS: fill-relative BUY/SELL distance, tick rounding, exact ticket, TP preserved, legacy mode, foreign/deal race, freeze level, rejected modification and spread offset re-anchor.'

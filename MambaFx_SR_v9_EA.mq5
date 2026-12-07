@@ -5,7 +5,7 @@
 //| No automatic entries. Use on a 5-minute US30 / NAS100 chart.     |
 //+------------------------------------------------------------------+
 #property copyright   "MambaFx S/R v9 (MT5 port)"
-#property version     "9.35"
+#property version     "9.37"
 #property description "At the freeze time (default 06:25 Los Angeles) it looks back 24h, builds candidate zones from 15m (2-bar) and 5m (3-bar) swings,"
 #property description "scores them with a logistic model and draws the best 2 above / 2 below price. Manual keys B/S/E/C and Day State / Day Risk panel."
 #include <Trade\Trade.mqh>
@@ -35,6 +35,7 @@ input group "Risk 資金風險"
 input double InpRiskMoney = 300.0; // 每筆資金風險金額（帳戶幣別，USD 帳戶即美元）
 input bool   InpFixedRisk = true;  // B/S 使用上述風險金額，自動計算整數手數
 input ENUM_PLAN_SL_MODE InpPlanSLMode = PLAN_SL_FILL_DISTANCE; // 規劃停損模式
+input bool   InpSpreadStops = true; // SL/TP 以圖上 Bid 為準：多單不從 Ask 量，空單自動加點差
 
 input group "Backtest 回測模式"
 input bool InpBacktestMode = false; // ON：停用 P 與交易日記，使用下方固定手數（不套用 LOW/MID 比例）
@@ -83,7 +84,7 @@ input group "Manual Keys 手動快捷鍵 (B買 S賣 E保本 C全平)"
 input bool   InpKeys     = true;    // 啟用鍵盤手動下單 (圖表要先點一下取得焦點)
 input double InpManLots  = 0.10;    // 手動手數
 input double InpManSL    = 50.0;    // 手動 SL 距離 (價格單位, 0 = 不設)
-input double InpManRR    = 1.0;     // 手動 TP = SL x 此倍數 (預設 1 = 盈虧比 1:1, 0 = 不設TP)
+input double InpManRR    = 3.0;     // 單一 TP = SL x 此倍數 (預設 3 = 盈虧比 1:3, 0 = 不設TP)；分批平倉關閉時使用
 input bool   InpDragLines = true;   // 持倉的 SL / TP 畫成線，用鍵盤移動 (1=切換 SL/TP, W/X 或 ↑/↓ 上下移)
 input double InpNudge     = 0.0;    // 每按一下移動多少 (價格單位, 0 = 自動: US30 5, NAS 2)
 
@@ -101,7 +102,7 @@ input double InpBE_Off   = 0.0;    // 保本位移 (價格單位, 例 1 = 進場
 input bool   InpBE_All   = false;  // 也套用到非本 EA 下的單 (一鍵 / 手機下單)
 
 input group "Partial Take Profit 分批平倉 (3 段)"
-input bool   InpPTP      = true;   // 啟用分批平倉
+input bool   InpPTP      = false;  // 啟用分批平倉 (預設關閉：單一 TP 用 InpManRR，1R 由自動保本處理)
 input double InpTP1_R    = 1.0;    // TP1 觸發 (R)
 input double InpTP1_Frac = 0.5;    // TP1 平倉比例 (佔初始手數, 0.5 = 50%)
 input double InpTP2_R    = 2.0;    // TP2 觸發 (R)
@@ -744,6 +745,8 @@ void ResetAll()
 #include "SpeedCalibration_MT5.mqh"
 #include "ManualExecution_MT5.mqh"
 #include "ManualSend_MT5.mqh"
+#include "SpreadStops_MT5.mqh"
+#include "DailyLock_MT5.mqh"
 
 int OnInit()
   {
@@ -784,6 +787,7 @@ int OnInit()
    if(!InpBacktestMode && InpFixedRisk && reopenPlan) PlanOpen(); else PlanRefresh();
    ShowRR();
    ManualSendStatus();
+   DailyLockRefresh();
    return INIT_SUCCEEDED;
   }
 
@@ -1463,6 +1467,7 @@ void OnTick()
    if(TN_Enable && !InpBacktestMode)
       TN_Scan();
    GuardTick();
+   DailyLockTick();
    PlanRefresh();
    ShowRR();
    if(InpDragLines)
@@ -1522,7 +1527,7 @@ void RefreshChartDrawings()
    PlanRefresh();
    ExtendList(g_all);
    ExtendList(g_prov);
-   Comment("Mamba v9.35 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
+   Comment("Mamba v9.37 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
    ChartRedraw();
   }
 //+------------------------------------------------------------------+
@@ -1533,6 +1538,7 @@ void ManualOpen(bool buy)
    if(g_manualSend.active || GetTickCount64()<g_manualSendReadyAt)
      { ManualSendStatus(); return; }
    DayUpdate();
+   if(!DailyLockAllow(buy)) return; // before sizing / LOW confirmation: a locked day sends nothing
    MqlTick quote;
    if(!SymbolInfoTick(_Symbol,quote) || quote.bid<=0 || quote.ask<=0)
      { GuardMessage("無有效報價，未下單",clrTomato); return; }
@@ -1553,7 +1559,21 @@ void ManualOpen(bool buy)
      }
    double rr=InpPTP ? InpTP3_R : InpManRR;
    string why;
-   if(fixedRisk)
+   bool spreadStops=fixedRisk && InpSpreadStops;
+   double stopOffset=0;
+   if(spreadStops)
+     {
+      PlanEnsure();
+      double tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+      if(tick<=0) tick=_Point;
+      planDistance=buy ? g_planEntries[side]-g_planStops[side] : g_planStops[side]-g_planEntries[side];
+      if(!SpreadOrderLevels(buy,follow,quote.bid,quote.ask,g_planEntries[side],g_planStops[side],
+                            g_planTPCustom[side],PlanTarget(side),rr,tick,_Digits,sl,tp,stopOffset))
+        { GuardMessage("未下單：規劃停損無效或現價已越過停損",clrTomato); return; }
+      if(!RiskLots(buy,px,sl,g_planRisk,lots,loss,why))
+        { GuardMessage("未下單："+why,clrTomato); return; }
+     }
+   else if(fixedRisk)
      {
       PlanEnsure();
       sl=TradePrice(g_planStops[side]);
@@ -1573,7 +1593,8 @@ void ManualOpen(bool buy)
    double baseLots=lots;
    if(!DayScaleLots(baseLots,fixedRisk,lots,why))
      { GuardMessage("未下單："+why,clrTomato); return; }
-   if(fixedRisk && g_planTPCustom[buy ? 0 : 1]) tp=PlanTarget(buy ? 0 : 1);
+   if(spreadStops) {} // SL / TP already converted from the Bid chart
+   else if(fixedRisk && g_planTPCustom[buy ? 0 : 1]) tp=PlanTarget(buy ? 0 : 1);
    else if(sl>0 && rr>0) tp=TradePrice(px+(buy ? 1 : -1)*MathAbs(px-sl)*rr);
    double stopDistance=SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)*_Point;
    if((sl>0 && (buy ? sl>=quote.bid || quote.bid-sl<stopDistance : sl<=quote.ask || sl-quote.ask<stopDistance)) ||
@@ -1596,7 +1617,7 @@ void ManualOpen(bool buy)
    if(!GuardAllow(buy)) return;
    ManualExecution execution;
    ZeroMemory(execution);
-   execution.buy=buy; execution.follow=follow; execution.distance=planDistance; execution.pipSize=PlanPipSize();
+   execution.buy=buy; execution.follow=follow; execution.distance=planDistance; execution.stopOffset=stopOffset; execution.pipSize=PlanPipSize();
    execution.planEntry=fixedRisk ? g_planEntries[side] : 0;
    execution.planSL=fixedRisk ? g_planStops[side] : 0;
    execution.planTP=fixedRisk ? PlanTarget(side) : 0;
@@ -2103,6 +2124,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &request,const MqlTradeResult &result)
   {
    ManualSendTransaction(trans,request,result);
+   if(trans.type==TRADE_TRANSACTION_DEAL_ADD) DailyLockRefresh(); // any symbol, any magic
    if(trans.type!=TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(trans.deal)) return;
    if(HistoryDealGetString(trans.deal,DEAL_SYMBOL)!=_Symbol) return;
    long magic=HistoryDealGetInteger(trans.deal,DEAL_MAGIC);
@@ -2117,6 +2139,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &
 void OnTimer()
   {
    ManualSendPoll();
+   DailyLockTick();
    if(TN_Enable && !InpBacktestMode)
       TN_Scan();
   }
@@ -2137,6 +2160,8 @@ void ResetLateState()
    g_dragOwner=0; g_dragButtonHeld=false; g_liveDragging=false; g_liveLeftDown=false; g_planLeftDown=false;
    g_lastMsc=0; g_lastPx=0; g_lastDir=0; g_lastSpeed=EMPTY_VALUE;
    DayConfirmReset();
+   g_dailyLockLosses = 0;
+   g_dailyLockDay = 0;
    g_dayDoneKey = 0;
    g_dayState = "PENDING";
    g_dayPct = EMPTY_VALUE;

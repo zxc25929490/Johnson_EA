@@ -5,7 +5,7 @@ struct ManualExecution
    ulong order,deal,positionId,started;
    long fillMsc;
    bool buy,follow,pending,owned;
-   double distance,pipSize,planEntry,planSL,planTP;
+   double distance,stopOffset,pipSize,planEntry,planSL,planTP;
    double bid,ask,reference,requestedSL,requestedTP,lots;
    double fillPrice,expectedSL,finalSL;
    string mode,status,context;
@@ -107,7 +107,8 @@ void ManualExecApply(ManualExecution &e)
      {
       double tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
       if(tick<=0) tick=_Point;
-      double desired=ManualDistanceStop(e.buy,e.fillPrice,e.distance,tick,_Digits);
+      // stopOffset = spread at send: keeps the planned room on the Bid chart after re-anchoring.
+      double desired=ManualDistanceStop(e.buy,e.fillPrice,e.distance+e.stopOffset,tick,_Digits);
       if(desired>0 && MathAbs(current-desired)<tick/2)
         { e.status="distance_already_set"; e.expectedSL=current; }
       else if(MathAbs(current-e.expectedSL)>=tick/2)

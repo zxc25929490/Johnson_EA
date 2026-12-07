@@ -374,15 +374,18 @@ void PlanRefresh()
    if(InpBacktestMode || !InpFixedRisk || !g_planMode) { PlanClear(); return; }
    PlanEnsure();
    if(g_planEntry<=0) return;
+   MqlTick quote;
+   double spread=InpSpreadStops && SymbolInfoTick(_Symbol,quote) && quote.ask>quote.bid && quote.bid>0 ? quote.ask-quote.bid : 0;
    for(int i=0;i<2;i++)
      {
       bool buy=i==0,active=buy==g_planBuy;
       string side=buy ? "buy_" : "sell_";
       string p=PFX+"plan_"+side;
       PlanDiagram(i,active);
-      double lots,loss;
+      double lots,loss,riskEntry,riskStop;
       string why;
-      bool valid=RiskLots(buy,g_planEntries[i],g_planStops[i],g_planRisk,lots,loss,why);
+      SpreadPreviewLevels(buy,g_planEntries[i],g_planStops[i],spread,riskEntry,riskStop);
+      bool valid=RiskLots(buy,riskEntry,riskStop,g_planRisk,lots,loss,why);
       if(valid) { double baseLots=lots; valid=DayScaleLots(baseLots,true,lots,why); }
       string text=(active ? "> " : "  ")+(buy ? "▲" : "▼")+StringFormat("  SL %.1f pips  |  ",MathAbs(g_planEntries[i]-g_planStops[i])/PlanPipSize());
       text+=valid ? DoubleToString(lots,0)+" lots" : why;

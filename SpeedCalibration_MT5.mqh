@@ -1,7 +1,7 @@
 // Optional calibration of the EA's actual speed samples, separate from TradingNote.
 input group "Speed Calibration 速度校準（僅即時行情）"
 input bool InpSpeedCalibration=false; // 記錄每秒最高 Tick pts/s；預設關閉
-input bool InpSpeedCalibrationTicks=true; // 同時保留逐筆報價與 Tick pts/s
+input bool InpSpeedCalibrationTicks=false; // 同時保留逐筆報價與 Tick pts/s；預設關閉
 
 int g_calFile=INVALID_HANDLE;
 long g_calSecond=0;
