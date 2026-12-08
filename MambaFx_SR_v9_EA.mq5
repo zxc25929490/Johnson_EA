@@ -5,7 +5,7 @@
 //| No automatic entries. Use on a 5-minute US30 / NAS100 chart.     |
 //+------------------------------------------------------------------+
 #property copyright   "MambaFx S/R v9 (MT5 port)"
-#property version     "9.37"
+#property version     "9.38"
 #property description "At the freeze time (default 06:25 Los Angeles) it looks back 24h, builds candidate zones from 15m (2-bar) and 5m (3-bar) swings,"
 #property description "scores them with a logistic model and draws the best 2 above / 2 below price. Manual keys B/S/E/C and Day State / Day Risk panel."
 #include <Trade\Trade.mqh>
@@ -747,6 +747,7 @@ void ResetAll()
 #include "ManualSend_MT5.mqh"
 #include "SpreadStops_MT5.mqh"
 #include "DailyLock_MT5.mqh"
+#include "BreakoutSim_MT5.mqh"
 
 int OnInit()
   {
@@ -1460,6 +1461,7 @@ void OnTick()
       UpdateSpeed();
    if(((InpLocalShow && InpDayShow) || (TN_Enable && !InpBacktestMode)) && !(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
       LocalTick(InpLocalShow && InpDayShow);
+   BreakSimTick(); // after LOCAL so an entry row sees the current value
    ManualExecPoll();
    CaptureInitialRisks(); // before breakeven or partial exits
    AutoBreakeven();
@@ -1527,7 +1529,7 @@ void RefreshChartDrawings()
    PlanRefresh();
    ExtendList(g_all);
    ExtendList(g_prov);
-   Comment("Mamba v9.37 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
+   Comment("Mamba v9.38 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
    ChartRedraw();
   }
 //+------------------------------------------------------------------+
@@ -2162,6 +2164,7 @@ void ResetLateState()
    DayConfirmReset();
    g_dailyLockLosses = 0;
    g_dailyLockDay = 0;
+   g_bsDay = 0;
    g_dayDoneKey = 0;
    g_dayState = "PENDING";
    g_dayPct = EMPTY_VALUE;

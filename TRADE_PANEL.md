@@ -1,4 +1,4 @@
-﻿# EA 9.37 / TradingNote MT5 Journal v6
+﻿# EA 9.38 / TradingNote MT5 Journal v6
 
 ## 鍵盤與規劃顯示
 
@@ -207,3 +207,13 @@ Experts 日誌記錄 [Mamba planner] 的 P-open / key-2 與每次鍵盤移動、
 - 圖上 y=208 顯示「每日風控鎖：今天虧損 0 / 1 筆」；鎖定後改為紅字「🔒 每日風控鎖：今天已虧 N 筆，停止開新倉到伺服器換日」，按 B / S 會跳出 Alert。
 - 回測模式（`InpBacktestMode`）不套用。EA 只能擋自己的 B / S，無法阻止 MT5 本身的下單按鈕或手機下單。
 - 新增 tests/Test-DailyLock.ps1（25 項：平倉／部分平倉／未平倉、昨天平倉、隔日平倉、手續費、close-by、跨商品、亂序、接線位置與預設值）；全部 16 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 實際下單驗證。
+
+## 9.38 機械突破模擬（開盤前 P 線）
+
+- 新增 `InpBreakSim`（預設 ON）。每天 09:25–09:30 ET 每個 tick 複製多空兩邊的 P 線（沒動過 P 時就是方框預設），09:30 前最後一份就是當天計畫。不下單，只寫檔：`MQL5\Files\TradingNote_MT5_BreakoutSim_<商品>.tsv`。每個商品只掛一張圖。
+- 規則與真實 B / S 相同：09:30 起到 `InpBreakSimTriggerMin`（預設 30 分鐘，即 10:00 ET）內，圖上 Bid 先碰到哪一邊的 Entry 就進那邊；SL／TP 用 `SpreadOrderLevels`（多單 Ask 成交、空單 SL／TP 加點差），停損模式、`InpManRR`、自訂 TP、`InpBE_R` 保本都沿用 EA 設定；到 `InpBreakSimCloseET`（預設 15:55 ET）仍未出場則以市價出場。每天每商品只模擬第一筆。兩邊同時成立（線交叉）記為 both_sides，不進場。
+- 列：PLAN（09:30：兩邊 P 線、rr、停損模式、保本 R、DAY、DAY RISK、方框）、ENTRY（方向、Bid／Ask、成交、SL、TP、1R 價差、當下 LOCAL 與 Tick 速度）、BE、EXIT（出場價、R、原因 target／stop／breakeven／time、MFE／MAE R）或 NOTRIGGER，以及 10:00:30 的 LOCAL（09:30–10:00 視窗最後的 LOCAL）。DAY 需要 09:29 那根 M1，PLAN 列可能仍是 PENDING，之後各列都會帶最新的 DAY。
+- R 以實際送單會用的 1R（成交價到 SL，含點差）計算，與 9.36 的手數計算一致；不含手續費與滑價。
+- EA 在當天中途重啟：讀回今天的 PLAN 列，用 `CopyTicksRange` 從 09:30 重播漏掉的 tick，已寫過的列不重寫，重播寫出的列 capture = replay、LOCAL 為 N/A。09:30 後才掛上 EA：用當下的 P（capture = late_start）並從 09:30 重播；超過觸發時間才掛上則當天不記錄。
+- 回測模式與 Strategy Tester 不執行。
+- 新增 tests/Test-BreakoutSim.ps1（40 項：直接執行正式的 BreakSimStep 與 SpreadOrderLevels；多空觸發、保本、目標、停損、跳空、時間出場、未觸發、交叉計畫、ABSOLUTE、自訂 TP、39 欄檔頭與重啟讀回欄位、只在即時盤執行、不下單）；全部 17 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 實際盤中驗證。
