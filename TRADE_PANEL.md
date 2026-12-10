@@ -1,4 +1,4 @@
-﻿# EA 9.38 / TradingNote MT5 Journal v6
+﻿# EA 9.39 / TradingNote MT5 Journal v6
 
 ## 鍵盤與規劃顯示
 
@@ -217,3 +217,11 @@ Experts 日誌記錄 [Mamba planner] 的 P-open / key-2 與每次鍵盤移動、
 - EA 在當天中途重啟：讀回今天的 PLAN 列，用 `CopyTicksRange` 從 09:30 重播漏掉的 tick，已寫過的列不重寫，重播寫出的列 capture = replay、LOCAL 為 N/A。09:30 後才掛上 EA：用當下的 P（capture = late_start）並從 09:30 重播；超過觸發時間才掛上則當天不記錄。
 - 回測模式與 Strategy Tester 不執行。
 - 新增 tests/Test-BreakoutSim.ps1（40 項：直接執行正式的 BreakSimStep 與 SpreadOrderLevels；多空觸發、保本、目標、停損、跳空、時間出場、未觸發、交叉計畫、ABSOLUTE、自訂 TP、39 欄檔頭與重啟讀回欄位、只在即時盤執行、不下單）；全部 17 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 實際盤中驗證。
+
+## 9.39 價格路徑（Tape，給 TradingNote 畫 MAE 路徑）
+- 每天 16:01 ET 後，EA 從券商的 Tick 歷史（`CopyTicksRange`，COPY_TICKS_INFO）重建 09:25–16:00 ET 的 Bid／Ask 最高最低：09:25–10:30 ET 每 1 秒一格，10:30 以後每 5 秒一格。寫進 `MQL5\Files\TradingNote_MT5_Tape_<商品>.tsv`，每天一列（約 100 KB）。
+- Tick 歷史屬於伺服器而不是帳號，所以 TradingNote 能替同一伺服器、任何帳號在這段時間內的交易畫路徑，也能畫機械突破模擬單的路徑；路徑用交易自己的進場價與初始 SL 換算 R。
+- 補存：預設往回 30 天（`InpTapeBackfillDays`），由新到舊每 3 秒補一天，只在 09:00–16:01 ET 以外補（第一次下載歷史可能讓圖表停頓）。沒有 tick 的日子（假日）寫 no_ticks 列，不再重試；歷史還沒好的日子最多重試 3 次。
+- 欄位：tape_version、symbol、day_et、start_srv、fine_seconds、coarse_step、total_seconds、digits、point、base、ticks、quality（complete／late_ticks／early_end／partial）、server、data。data 每格 `d,h,a,b`（點數）：Bid 低點相對上一格的變化、Bid 高−低、Ask 低−Bid 低、Ask 高−Bid 高；沒有 tick 的格子留空。
+- `InpTape` 預設開啟；回測模式與 Strategy Tester 不執行；不下單。
+- 新增 tests/Test-PriceTape.ps1（19 項：直接執行正式的 TapeBucket／TapeEncode；1 秒／5 秒分格邊界、編碼、無效與超出範圍的 tick、14 欄檔頭、計時器接線、只在即時盤、交易時段不補存）；全部 18 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 實際盤中驗證。
