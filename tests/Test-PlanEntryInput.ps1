@@ -28,6 +28,7 @@ public static class EntryInputProbe {
  public static double Tick=0.25;
  public static double Pip=1;
  public const int CHARTEVENT_CLICK=1,CHARTEVENT_OBJECT_CLICK=2,CHARTEVENT_KEYDOWN=3,CHARTEVENT_MOUSE_MOVE=4,CHARTEVENT_CHART_CHANGE=5;
+ public static bool PlanAvailable(){return !InpBacktestMode && InpFixedRisk;}
  public static bool InpBacktestMode=false,InpFixedRisk=true,g_planMode=true,g_planDragging=false;
  public static int HitSide=-1,HitPart=-1,g_planDragY;
  public static bool UseGeometry=false,g_planBuy=true;

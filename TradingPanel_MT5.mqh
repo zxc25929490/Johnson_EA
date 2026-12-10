@@ -5,6 +5,8 @@ input group "Trade Planner 下單規劃"
 input double InpPlanPipSize = 0.0; // 顯示用 pip 大小，0=指數 1.0 / 外匯依位數
 
 double g_planEntry=0, g_planSL=0, g_planRisk=0;
+bool g_tvPlanSession=false; // Explicit TradingView import in the visual tester.
+bool PlanAvailable() { return g_tvPlanSession || (!InpBacktestMode && InpFixedRisk); }
 bool g_planMode=false, g_planBuy=true;
 CCanvas g_planZoneCanvas[4]; // BUY risk/reward, SELL risk/reward; genuine ARGB alpha
 double g_planTP[2]; bool g_planTPCustom[2];
@@ -235,7 +237,7 @@ void PlanDiagram(int i,bool active)
 
 void PlanOpen()
   {
-   if(InpBacktestMode || !InpFixedRisk) return;
+   if(!PlanAvailable()) return;
    PlanEnsure();
    if(g_planEntries[0]<=0 || g_planEntries[1]<=0)
      { GuardMessage("P 暫無報價與 K 棒資料，請等圖表載入",clrTomato); return; }
@@ -371,7 +373,7 @@ void PlanClear()
 
 void PlanRefresh()
   {
-   if(InpBacktestMode || !InpFixedRisk || !g_planMode) { PlanClear(); return; }
+   if(!PlanAvailable() || !g_planMode) { PlanClear(); return; }
    PlanEnsure();
    if(g_planEntry<=0) return;
    MqlTick quote;
@@ -508,7 +510,7 @@ bool PlanMouseMove(int x,int y,const string flags,bool allowStart=false)
 
 bool PlanEvent(int id,const long &lparam,const double &dparam,const string &name)
   {
-   if(InpBacktestMode || !InpFixedRisk || !g_planMode) return false;
+   if(!PlanAvailable() || !g_planMode) return false;
    // Mouse movement is dispatched exclusively by DragMouseEvent.
    if(id==CHARTEVENT_OBJECT_CLICK)
      {
@@ -524,7 +526,7 @@ bool PlanEvent(int id,const long &lparam,const double &dparam,const string &name
   }
 bool PlanKey(int key,bool repeat)
   {
-   if(InpBacktestMode || !InpFixedRisk)
+   if(!PlanAvailable())
      {
       if(key!='P') return false;
       if(!repeat) GuardMessage(InpBacktestMode ? "回測模式已停用 P" : "請先開啟固定資金風險才能使用 P",clrTomato);
@@ -574,6 +576,7 @@ void PlanCancel()
   {
    PlanEntryClose();
    PlanMouseRelease();
+   g_tvPlanSession=false;
    g_planMode=false;
    if(g_planMouseOwned)
      {

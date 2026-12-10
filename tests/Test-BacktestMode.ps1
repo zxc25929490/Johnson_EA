@@ -11,9 +11,10 @@ foreach($call in $calls) {
  $prefix=$ea.Substring([Math]::Max(0,$call.Index-70),[Math]::Min(70,$call.Index))
  if($prefix -notmatch 'if\(TN_Enable && !InpBacktestMode\)\s*$'){throw "Ungated journal call: $($call.Value)"}
 }
+if(!$panel.Contains('return g_tvPlanSession || (!InpBacktestMode && InpFixedRisk);')){throw 'Unexpected planner availability'}
 foreach($name in @('PlanRefresh','PlanEvent','PlanKey','PlanOpen')) {
  $fn=[regex]::Match($panel,"(?s)(?:void|bool) $name\(.*?(?=\r?\n  \})").Value
- if(!$fn -or $fn -notmatch 'if\(InpBacktestMode'){throw "Planner route $name not disabled"}
+ if(!$fn -or $fn -notmatch 'if\(!PlanAvailable\(\)'){throw "Planner route $name not disabled"}
 }
 if($ea -notmatch 'if\(!InpBacktestMode && InpFixedRisk && reopenPlan\)'){throw 'Saved P state can reopen in mode'}
 $manual=[regex]::Match($ea,'(?s)void ManualOpen\(.*?(?=void ManualBreakeven)').Value

@@ -26,7 +26,7 @@ bool DragMouseEvent(int id,long lparam,double dparam,string flags)
    else if(!click && g_dragOwner!=0)
      { x=g_dragLastX; y=g_dragLastY; } // delayed button-up must not use a later hover position
    int side=-1,part=-1;
-   bool previewHit=InpFixedRisk && g_planMode && PlanMouseHit(x,y,side,part);
+   bool previewHit=PlanAvailable() && g_planMode && PlanMouseHit(x,y,side,part);
    ulong ticket=0;
    bool sl=true;
    double level=0;

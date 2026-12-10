@@ -102,7 +102,7 @@ void PlanEntryClose()
 
 void PlanEntryOpen(int side,int x,int y)
   {
-   if(InpBacktestMode || !InpFixedRisk || !g_planMode || side<-1 || side>1) return;
+   if(!PlanAvailable() || !g_planMode || side<-1 || side>1) return;
    PlanMouseRelease(); LiveDragCancel();
    g_dragOwner=0; g_dragButtonHeld=false;
    if(side>=0) PlanSelectSide(side,"entry-input");
@@ -149,7 +149,7 @@ bool PlanEntryEvent(int id,long lparam,double dparam,string name)
   {
    if(g_planEntryEditing)
      {
-      if(InpBacktestMode || !g_planMode) { PlanEntryClose(); return false; }
+      if(!PlanAvailable() || !g_planMode) { PlanEntryClose(); return false; }
       if(id==CHARTEVENT_KEYDOWN)
         {
          bool repeat=false; int key=ResolveKey(lparam,name,repeat);
@@ -169,7 +169,7 @@ bool PlanEntryEvent(int id,long lparam,double dparam,string name)
       if(id==CHARTEVENT_CHART_CHANGE) PlanEntryDraw();
       return false;
      }
-   if(InpBacktestMode || !InpFixedRisk || !g_planMode) return false;
+   if(!PlanAvailable() || !g_planMode) return false;
    if(id!=CHARTEVENT_CLICK && id!=CHARTEVENT_OBJECT_CLICK) return false;
    int x=(int)lparam,y=(int)dparam,side=-1,part=-1;
    if(id==CHARTEVENT_OBJECT_CLICK && name==PFX+"plan_buy_slline") { side=0; part=1; }

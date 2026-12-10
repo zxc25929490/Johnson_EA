@@ -2,7 +2,7 @@ input group "TradingView 回測繪圖"
 input bool InpTVDrawings=true;
 input int InpTVUtcOffsetMinutes=0; // 測試日期的券商 UTC 偏移（分鐘）
 
-struct TVShape { string id,row; bool zone; string side; double levels[3]; };
+struct TVShape { string id,row; bool zone; };
 TVShape tvShapes[];
 string tvVersion;
 ulong tvLastPoll;
@@ -10,11 +10,51 @@ bool tvEnabled;
 
 string TVKey(string id) { return "TN.import."+id+"."; }
 
-void TVLevel(string name,datetime a,datetime b,double price,color col)
+string tvPlanRow[2];
+
+void TVPlans(TVShape &batch[])
 {
-   MakeLine(name,a,b,price,col,STYLE_SOLID);
-   ObjectSetInteger(0,name,OBJPROP_SELECTABLE,true);
-   ObjectSetString(0,name,OBJPROP_TOOLTIP,name+"  "+DoubleToString(price,_Digits));
+   int chosen[2]={-1,-1};
+   long latest[2]={0,0};
+   for(int i=0;i<ArraySize(batch);i++)
+   {
+      if(batch[i].zone) continue;
+      string v[]; StringSplit(batch[i].row,'|',v);
+      int side=v[0]=="longposition" ? 0 : 1;
+      long t=StringToInteger(v[2]);
+      if(t>=latest[side]) {chosen[side]=i; latest[side]=t;}
+   }
+   int active=-1;
+   for(int side=0;side<2;side++)
+   {
+      if(chosen[side]<0)
+      {
+         if(tvPlanRow[side]!="")
+         {
+            g_planEntries[side]=0; g_planStops[side]=0; g_planTP[side]=0;
+            g_planTouched[side]=false; g_planTPCustom[side]=false;
+            g_planGroup[side]=false; tvPlanRow[side]="";
+         }
+         continue;
+      }
+      string row=batch[chosen[side]].row;
+      if(row==tvPlanRow[side] && g_planMode) continue;
+      string v[]; StringSplit(row,'|',v);
+      double entry=TradePrice(StringToDouble(v[4])),stop=TradePrice(StringToDouble(v[5])),tp=TradePrice(StringToDouble(v[6]));
+      if(entry<=0 || stop<=0 || tp<=0 || (side==0 ? stop>=entry || tp<=entry : stop<=entry || tp>=entry))
+        { Print("TradingView: invalid P levels ",row); continue; }
+      g_planEntries[side]=entry; g_planStops[side]=stop; g_planTP[side]=tp;
+      g_planTPCustom[side]=true; g_planTouched[side]=true; tvPlanRow[side]=row;
+      if(active<0 || latest[side]>=latest[active]) active=side;
+   }
+   if(active>=0)
+   {
+      g_tvPlanSession=true;
+      PlanSetActive(active);
+      if(!g_planMode) PlanOpen();
+      else { PlanSelectSide(active,"TradingView"); PlanRefresh(); }
+   }
+   else if(g_tvPlanSession && tvPlanRow[0]=="" && tvPlanRow[1]=="") PlanCancel();
 }
 
 void TVDraw(string &v[])
@@ -22,29 +62,22 @@ void TVDraw(string &v[])
    string key=TVKey(v[1]);
    datetime a=(datetime)(StringToInteger(v[2])+60*InpTVUtcOffsetMinutes);
    datetime b=(datetime)(StringToInteger(v[3])+60*InpTVUtcOffsetMinutes);
-   double entry=StringToDouble(v[4]),edge=StringToDouble(v[5]);
-   if(v[0]=="rectangle")
-   {
-      datetime left=MathMin(a,b);
-      datetime right=MathMax(MathMax(a,b),iTime(_Symbol,_Period,0)+3*PeriodSeconds());
-      ObjectCreate(0,key+"fill",OBJ_RECTANGLE,0,left,entry,right,edge);
-      ObjectSetInteger(0,key+"fill",OBJPROP_FILL,true);
-      ObjectSetInteger(0,key+"fill",OBJPROP_BACK,true);
-      ObjectSetInteger(0,key+"fill",OBJPROP_COLOR,Blend(InpCol2,InpTr2));
-      SetCommon(key+"fill");
-      ObjectCreate(0,key+"border",OBJ_RECTANGLE,0,left,entry,right,edge);
-      ObjectSetInteger(0,key+"border",OBJPROP_COLOR,InpCol2);
-      ObjectSetInteger(0,key+"border",OBJPROP_SELECTABLE,true);
-   }
-   else
-   {
-      string side=(v[0]=="longposition" ? "Long " : "Short ");
-      TVLevel(key+side+"Entry",a,b,entry,clrWhite);
-      TVLevel(key+side+"SL",a,b,edge,C'251,146,60');
-      TVLevel(key+side+"TP",a,b,StringToDouble(v[6]),C'74,222,128');
-   }
+   datetime bar=iTime(_Symbol,_Period,0);
+   datetime left=MathMin(MathMin(a,b),bar-3*PeriodSeconds());
+   datetime right=MathMax(MathMax(a,b),bar+3*PeriodSeconds());
+   double top=MathMax(StringToDouble(v[4]),StringToDouble(v[5]));
+   double bot=MathMin(StringToDouble(v[4]),StringToDouble(v[5]));
+   ObjectCreate(0,key+"fill",OBJ_RECTANGLE,0,left,top,right,bot);
+   ObjectSetInteger(0,key+"fill",OBJPROP_FILL,true);
+   ObjectSetInteger(0,key+"fill",OBJPROP_BACK,true);
+   ObjectSetInteger(0,key+"fill",OBJPROP_COLOR,Blend(InpCol3,InpTr2));
+   SetCommon(key+"fill");
+   ObjectCreate(0,key+"border",OBJ_RECTANGLE,0,left,top,right,bot);
+   ObjectSetInteger(0,key+"border",OBJPROP_COLOR,InpCol3);
+   ObjectSetInteger(0,key+"border",OBJPROP_WIDTH,2);
+   ObjectSetInteger(0,key+"border",OBJPROP_SELECTABLE,true);
+   MakeText(key+"label",bar,top,"TV "+DoubleToString(bot,_Digits)+" - "+DoubleToString(top,_Digits),InpCol3,ANCHOR_RIGHT_LOWER);
 }
-
 void TVRead()
 {
    int f=FileOpen("TN-"+_Symbol+".txt",FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
@@ -61,8 +94,6 @@ void TVRead()
       if(StringSplit(row,'|',v)!=7 || v[1]=="" || (v[0]!="rectangle" && v[0]!="longposition" && v[0]!="shortposition"))
         { FileClose(f); return; }
       incoming[i].id=v[1]; incoming[i].row=row; incoming[i].zone=(v[0]=="rectangle");
-      incoming[i].side=(v[0]=="longposition" ? "Long " : "Short ");
-      for(int n=0;n<3;n++) incoming[i].levels[n]=StringToDouble(v[4+n]);
    }
    bool complete=(FileReadString(f)=="END");
    FileClose(f);
@@ -78,8 +109,9 @@ void TVRead()
       bool known=false;
       for(int i=0;i<ArraySize(tvShapes);i++) if(incoming[j].row==tvShapes[i].row)
         {incoming[j]=tvShapes[i]; known=true; break;}
-      if(!known) {string v[]; StringSplit(incoming[j].row,'|',v); TVDraw(v);}
+      if(incoming[j].zone && !known) {string v[]; StringSplit(incoming[j].row,'|',v); TVDraw(v);}
    }
+   TVPlans(incoming);
    ArrayResize(tvShapes,count);
    for(int j=0;j<count;j++) tvShapes[j]=incoming[j];
    tvVersion=version;
@@ -97,29 +129,16 @@ void TVTick()
    datetime horizon=iTime(_Symbol,_Period,0)+3*PeriodSeconds();
    for(int i=0;i<ArraySize(tvShapes);i++)
    {
-      if(!tvShapes[i].zone)
-      {
-         string labels[3]={"Entry","SL","TP"};
-         for(int n=0;n<3;n++)
-         {
-            string line=TVKey(tvShapes[i].id)+tvShapes[i].side+labels[n];
-            double a=ObjectGetDouble(0,line,OBJPROP_PRICE,0),b=ObjectGetDouble(0,line,OBJPROP_PRICE,1);
-            double old=tvShapes[i].levels[n];
-            if(a==old && b==old) continue;
-            double moved=(MathAbs(a-old)>=MathAbs(b-old) ? a : b);
-            ObjectSetDouble(0,line,OBJPROP_PRICE,0,moved);
-            ObjectSetDouble(0,line,OBJPROP_PRICE,1,moved);
-            ObjectSetString(0,line,OBJPROP_TOOLTIP,tvShapes[i].side+labels[n]+"  "+DoubleToString(moved,_Digits));
-            tvShapes[i].levels[n]=moved;
-         }
-         continue;
-      }
+      if(!tvShapes[i].zone) continue;
       string key=TVKey(tvShapes[i].id),border=key+"border",fill=key+"fill";
       datetime a=(datetime)ObjectGetInteger(0,border,OBJPROP_TIME,0);
       datetime end=(datetime)ObjectGetInteger(0,border,OBJPROP_TIME,1);
       datetime b=MathMax(end,horizon);
       if(b!=end) ObjectSetInteger(0,border,OBJPROP_TIME,1,b);
-      ObjectMove(0,fill,0,a,ObjectGetDouble(0,border,OBJPROP_PRICE,0));
+      double p=ObjectGetDouble(0,border,OBJPROP_PRICE,0),q=ObjectGetDouble(0,border,OBJPROP_PRICE,1);
+      ObjectMove(0,key+"label",0,MathMin(b,horizon),MathMax(p,q));
+      ObjectSetString(0,key+"label",OBJPROP_TEXT,"TV "+DoubleToString(MathMin(p,q),_Digits)+" - "+DoubleToString(MathMax(p,q),_Digits));
+      ObjectMove(0,fill,0,a,p);
       ObjectMove(0,fill,1,b,ObjectGetDouble(0,border,OBJPROP_PRICE,1));
    }
 }
