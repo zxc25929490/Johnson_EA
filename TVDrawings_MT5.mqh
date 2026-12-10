@@ -2,7 +2,7 @@ input group "TradingView 回測繪圖"
 input bool InpTVDrawings=true;
 input int InpTVUtcOffsetMinutes=0; // 測試日期的券商 UTC 偏移（分鐘）
 
-struct TVShape { string id,row; bool zone; datetime handleTime; double handlePrice; };
+struct TVShape { string id,row; bool zone; bool customRight; datetime lastBar; };
 TVShape tvShapes[];
 string tvVersion;
 ulong tvLastPoll;
@@ -75,12 +75,12 @@ void TVDraw(string &v[])
    ObjectCreate(0,key+"border",OBJ_RECTANGLE,0,left,top,right,bot);
    ObjectSetInteger(0,key+"border",OBJPROP_COLOR,InpCol3);
    ObjectSetInteger(0,key+"border",OBJPROP_WIDTH,2);
-   ObjectSetInteger(0,key+"border",OBJPROP_SELECTABLE,true);
-   ObjectSetInteger(0,key+"border",OBJPROP_SELECTED,true);
+   ObjectSetInteger(0,key+"border",OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0,key+"border",OBJPROP_SELECTED,false);
    ObjectSetInteger(0,key+"border",OBJPROP_ZORDER,2);
    MakeText(key+"label",bar,top,"↕ TV "+DoubleToString(bot,_Digits)+" - "+DoubleToString(top,_Digits),InpCol3,ANCHOR_RIGHT_LOWER);
-   ObjectSetInteger(0,key+"label",OBJPROP_SELECTABLE,true);
-   ObjectSetInteger(0,key+"label",OBJPROP_SELECTED,true);
+   ObjectSetInteger(0,key+"label",OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0,key+"label",OBJPROP_SELECTED,false);
    ObjectSetInteger(0,key+"label",OBJPROP_ZORDER,3);
    ObjectSetString(0,key+"label",OBJPROP_TOOLTIP,"拖曳此標籤可移動整個 TV 區域");
 }
@@ -125,51 +125,82 @@ void TVRead()
    PrintFormat("TradingView: %d drawings imported for %s",count,_Symbol);
 }
 
+string tvLayout="",tvSession="";
+string TVEditPath(string id){return "TN-zone-"+_Symbol+"-"+id+".edit";}
+
 void TVTick()
 {
    if(!tvEnabled) return;
    ulong now=GetTickCount64();
-   if(now-tvLastPoll<150) return;
+   if(now-tvLastPoll<100) return;
    tvLastPoll=now;
    TVRead();
-   datetime horizon=iTime(_Symbol,_Period,0)+3*PeriodSeconds();
+   datetime bar=iTime(_Symbol,_Period,0);
+   int width=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS);
+   int height=(int)ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
+   string layout=tvSession+"|"+tvVersion+"|"+(string)width+"|"+(string)height+"\r\n";
+   int win=0; datetime t0,t1; double p0,p1;
+   if(!ChartXYToTimePrice(0,width/2,height/2,win,t0,p0) || win!=0 ||
+      !ChartXYToTimePrice(0,width/2+32,height/2+32,win,t1,p1) || win!=0) return;
    for(int i=0;i<ArraySize(tvShapes);i++)
    {
       if(!tvShapes[i].zone) continue;
-      string key=TVKey(tvShapes[i].id),border=key+"border",fill=key+"fill";
+      string id=tvShapes[i].id,key=TVKey(id),border=key+"border";
+      if(ObjectFind(0,border)<0) continue;
       datetime a=(datetime)ObjectGetInteger(0,border,OBJPROP_TIME,0);
-      datetime end=(datetime)ObjectGetInteger(0,border,OBJPROP_TIME,1);
-      string handle=key+"label";
-      if(ObjectFind(0,border)<0 || ObjectFind(0,handle)<0) continue;
-      double p=ObjectGetDouble(0,border,OBJPROP_PRICE,0),q=ObjectGetDouble(0,border,OBJPROP_PRICE,1);
-      datetime ht=(datetime)ObjectGetInteger(0,handle,OBJPROP_TIME);
-      double hp=ObjectGetDouble(0,handle,OBJPROP_PRICE);
-      // Native chart objects remain editable in the visual tester without mouse events.
-      // Compare with the last anchor written by the EA before performing any layout updates.
-      if(tvShapes[i].handleTime!=0 && (ht!=tvShapes[i].handleTime || hp!=tvShapes[i].handlePrice))
+      datetime b=(datetime)ObjectGetInteger(0,border,OBJPROP_TIME,1);
+      double top=ObjectGetDouble(0,border,OBJPROP_PRICE,0),bot=ObjectGetDouble(0,border,OBJPROP_PRICE,1);
+      string edit=TVEditPath(id);
+      if(FileIsExist(edit,FILE_COMMON))
       {
-         long dt=ht-tvShapes[i].handleTime;
-         double dp=hp-tvShapes[i].handlePrice;
-         a=(datetime)((long)a+dt); end=(datetime)((long)end+dt); p+=dp; q+=dp;
-         ObjectMove(0,border,0,a,p);
-         ObjectMove(0,border,1,end,q);
+         int f=FileOpen(edit,FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON);
+         if(f!=INVALID_HANDLE)
+         {
+            string v[],line=FileReadString(f);
+            FileClose(f);
+            if(StringSplit(line,'|',v)==6 && v[0]==tvSession && v[1]==tvVersion)
+            {
+               datetime left=(datetime)StringToInteger(v[2]),right=(datetime)StringToInteger(v[3]);
+               double hi=TradePrice(StringToDouble(v[4])),lo=TradePrice(StringToDouble(v[5]));
+               if(left>0 && right>left && hi>lo && lo>0)
+               {
+                  a=left; b=right; top=hi; bot=lo;
+                  tvShapes[i].customRight=true;
+                  tvShapes[i].lastBar=bar;
+                  ObjectMove(0,border,0,a,top);
+               }
+            }
+            FileDelete(edit,FILE_COMMON);
+         }
       }
-      datetime b=MathMax(end,horizon);
-      if(b!=end) ObjectSetInteger(0,border,OBJPROP_TIME,1,b);
-      datetime anchor=MathMax(MathMin(a,b),MathMin(b,iTime(_Symbol,_Period,0)));
-      double top=MathMax(p,q);
-      if(anchor!=ht || top!=hp) ObjectMove(0,handle,0,anchor,top);
-      tvShapes[i].handleTime=anchor;
-      tvShapes[i].handlePrice=top;
-      ObjectSetString(0,handle,OBJPROP_TEXT,"↕ TV "+DoubleToString(MathMin(p,q),_Digits)+" - "+DoubleToString(top,_Digits));
-      ObjectMove(0,fill,0,a,p);
-      ObjectMove(0,fill,1,b,q);
+      if(tvShapes[i].customRight)
+      {
+         if(bar>tvShapes[i].lastBar) b+=(int)(bar-tvShapes[i].lastBar);
+      }
+      else b=MathMax(b,bar+3*PeriodSeconds());
+      tvShapes[i].lastBar=bar;
+      ObjectMove(0,border,1,b,bot);
+      ObjectMove(0,key+"fill",0,a,top);
+      ObjectMove(0,key+"fill",1,b,bot);
+      ObjectMove(0,key+"label",0,MathMax(a,MathMin(b,bar)),top);
+      ObjectSetString(0,key+"label",OBJPROP_TEXT,"TV "+DoubleToString(bot,_Digits)+" - "+DoubleToString(top,_Digits));
+      int x,y,r,s;
+      if(ChartTimePriceToXY(0,0,a,top,x,y) && ChartTimePriceToXY(0,0,b,bot,r,s))
+         layout+=id+"|"+(string)x+"|"+(string)y+"|"+(string)r+"|"+(string)s+"|"+(string)(long)a+"|"+(string)(long)b+
+                 "|"+DoubleToString(top,10)+"|"+DoubleToString(bot,10)+"|"+DoubleToString((double)(t1-t0)/32,6)+"|"+DoubleToString((p1-p0)/32,12)+"\r\n";
    }
+   if(layout==tvLayout) return;
+   string path="TN-zone-"+_Symbol+".layout";
+   int f=FileOpen(path+".tmp",FILE_COMMON|FILE_WRITE|FILE_TXT|FILE_ANSI);
+   if(f==INVALID_HANDLE) return;
+   FileWriteString(f,layout+"END"); FileClose(f);
+   if(FileMove(path+".tmp",FILE_COMMON,path,FILE_COMMON|FILE_REWRITE)) tvLayout=layout;
 }
 void TVInit()
 {
    tvEnabled=InpTVDrawings && MQLInfoInteger(MQL_VISUAL_MODE);
    if(!tvEnabled) return;
+   tvSession=(string)ChartID()+"-"+(string)GetMicrosecondCount();
    // Start receiving after launch. Do not replay a snapshot from a previous test.
    int f=FileOpen("TN-"+_Symbol+".txt",FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
    if(f!=INVALID_HANDLE) {FileReadString(f); FileReadString(f); tvVersion=FileReadString(f); FileClose(f);}
