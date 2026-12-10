@@ -2,7 +2,7 @@ input group "TradingView 回測繪圖"
 input bool InpTVDrawings=true;
 input int InpTVUtcOffsetMinutes=0; // 測試日期的券商 UTC 偏移（分鐘）
 
-struct TVShape { string id,row; bool zone; };
+struct TVShape { string id,row; bool zone; datetime handleTime; double handlePrice; };
 TVShape tvShapes[];
 string tvVersion;
 ulong tvLastPoll;
@@ -76,7 +76,13 @@ void TVDraw(string &v[])
    ObjectSetInteger(0,key+"border",OBJPROP_COLOR,InpCol3);
    ObjectSetInteger(0,key+"border",OBJPROP_WIDTH,2);
    ObjectSetInteger(0,key+"border",OBJPROP_SELECTABLE,true);
-   MakeText(key+"label",bar,top,"TV "+DoubleToString(bot,_Digits)+" - "+DoubleToString(top,_Digits),InpCol3,ANCHOR_RIGHT_LOWER);
+   ObjectSetInteger(0,key+"border",OBJPROP_SELECTED,true);
+   ObjectSetInteger(0,key+"border",OBJPROP_ZORDER,2);
+   MakeText(key+"label",bar,top,"↕ TV "+DoubleToString(bot,_Digits)+" - "+DoubleToString(top,_Digits),InpCol3,ANCHOR_RIGHT_LOWER);
+   ObjectSetInteger(0,key+"label",OBJPROP_SELECTABLE,true);
+   ObjectSetInteger(0,key+"label",OBJPROP_SELECTED,true);
+   ObjectSetInteger(0,key+"label",OBJPROP_ZORDER,3);
+   ObjectSetString(0,key+"label",OBJPROP_TOOLTIP,"拖曳此標籤可移動整個 TV 區域");
 }
 void TVRead()
 {
@@ -133,13 +139,31 @@ void TVTick()
       string key=TVKey(tvShapes[i].id),border=key+"border",fill=key+"fill";
       datetime a=(datetime)ObjectGetInteger(0,border,OBJPROP_TIME,0);
       datetime end=(datetime)ObjectGetInteger(0,border,OBJPROP_TIME,1);
+      string handle=key+"label";
+      if(ObjectFind(0,border)<0 || ObjectFind(0,handle)<0) continue;
+      double p=ObjectGetDouble(0,border,OBJPROP_PRICE,0),q=ObjectGetDouble(0,border,OBJPROP_PRICE,1);
+      datetime ht=(datetime)ObjectGetInteger(0,handle,OBJPROP_TIME);
+      double hp=ObjectGetDouble(0,handle,OBJPROP_PRICE);
+      // Native chart objects remain editable in the visual tester without mouse events.
+      // Compare with the last anchor written by the EA before performing any layout updates.
+      if(tvShapes[i].handleTime!=0 && (ht!=tvShapes[i].handleTime || hp!=tvShapes[i].handlePrice))
+      {
+         long dt=ht-tvShapes[i].handleTime;
+         double dp=hp-tvShapes[i].handlePrice;
+         a=(datetime)((long)a+dt); end=(datetime)((long)end+dt); p+=dp; q+=dp;
+         ObjectMove(0,border,0,a,p);
+         ObjectMove(0,border,1,end,q);
+      }
       datetime b=MathMax(end,horizon);
       if(b!=end) ObjectSetInteger(0,border,OBJPROP_TIME,1,b);
-      double p=ObjectGetDouble(0,border,OBJPROP_PRICE,0),q=ObjectGetDouble(0,border,OBJPROP_PRICE,1);
-      ObjectMove(0,key+"label",0,MathMin(b,horizon),MathMax(p,q));
-      ObjectSetString(0,key+"label",OBJPROP_TEXT,"TV "+DoubleToString(MathMin(p,q),_Digits)+" - "+DoubleToString(MathMax(p,q),_Digits));
+      datetime anchor=MathMax(MathMin(a,b),MathMin(b,iTime(_Symbol,_Period,0)));
+      double top=MathMax(p,q);
+      if(anchor!=ht || top!=hp) ObjectMove(0,handle,0,anchor,top);
+      tvShapes[i].handleTime=anchor;
+      tvShapes[i].handlePrice=top;
+      ObjectSetString(0,handle,OBJPROP_TEXT,"↕ TV "+DoubleToString(MathMin(p,q),_Digits)+" - "+DoubleToString(top,_Digits));
       ObjectMove(0,fill,0,a,p);
-      ObjectMove(0,fill,1,b,ObjectGetDouble(0,border,OBJPROP_PRICE,1));
+      ObjectMove(0,fill,1,b,q);
    }
 }
 void TVInit()
