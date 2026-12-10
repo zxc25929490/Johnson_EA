@@ -38,7 +38,6 @@ void TVPlans(TVShape &batch[])
          continue;
       }
       string row=batch[chosen[side]].row;
-      if(row==tvPlanRow[side] && g_planMode) continue;
       string v[]; StringSplit(row,'|',v);
       double entry=TradePrice(StringToDouble(v[4])),stop=TradePrice(StringToDouble(v[5])),tp=TradePrice(StringToDouble(v[6]));
       if(entry<=0 || stop<=0 || tp<=0 || (side==0 ? stop>=entry || tp<=entry : stop<=entry || tp>=entry))
@@ -78,11 +77,11 @@ void TVDraw(string &v[])
    ObjectSetInteger(0,key+"border",OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,key+"border",OBJPROP_SELECTED,false);
    ObjectSetInteger(0,key+"border",OBJPROP_ZORDER,2);
-   MakeText(key+"label",bar,top,"↕ TV "+DoubleToString(bot,_Digits)+" - "+DoubleToString(top,_Digits),InpCol3,ANCHOR_RIGHT_LOWER);
+   MakeText(key+"label",bar,top,"TV "+DoubleToString(bot,_Digits)+" - "+DoubleToString(top,_Digits),InpCol3,ANCHOR_RIGHT_LOWER);
    ObjectSetInteger(0,key+"label",OBJPROP_SELECTABLE,false);
    ObjectSetInteger(0,key+"label",OBJPROP_SELECTED,false);
    ObjectSetInteger(0,key+"label",OBJPROP_ZORDER,3);
-   ObjectSetString(0,key+"label",OBJPROP_TOOLTIP,"拖曳此標籤可移動整個 TV 區域");
+   ObjectSetString(0,key+"label",OBJPROP_TOOLTIP,"框內拖移，邊緣調整大小");
 }
 void TVRead()
 {
@@ -104,18 +103,13 @@ void TVRead()
    bool complete=(FileReadString(f)=="END");
    FileClose(f);
    if(!complete) return;
-   for(int i=0;i<ArraySize(tvShapes);i++)
-   {
-      bool keep=false;
-      for(int j=0;j<count;j++) if(incoming[j].row==tvShapes[i].row) {keep=true; break;}
-      if(!keep) ObjectsDeleteAll(0,TVKey(tvShapes[i].id));
-   }
+   // A fresh export is authoritative, even when the TradingView rows are identical.
+   ObjectsDeleteAll(0,"TN.import.");
    for(int j=0;j<count;j++)
    {
-      bool known=false;
-      for(int i=0;i<ArraySize(tvShapes);i++) if(incoming[j].row==tvShapes[i].row)
-        {incoming[j]=tvShapes[i]; known=true; break;}
-      if(incoming[j].zone && !known) {string v[]; StringSplit(incoming[j].row,'|',v); TVDraw(v);}
+      if(!incoming[j].zone) continue;
+      string v[]; StringSplit(incoming[j].row,'|',v);
+      TVDraw(v);
    }
    TVPlans(incoming);
    ArrayResize(tvShapes,count);
