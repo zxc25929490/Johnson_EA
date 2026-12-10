@@ -749,6 +749,7 @@ void ResetAll()
 #include "DailyLock_MT5.mqh"
 #include "BreakoutSim_MT5.mqh"
 #include "PriceTape_MT5.mqh"
+#include "TVDrawings_MT5.mqh"
 
 int OnInit()
   {
@@ -782,6 +783,7 @@ int OnInit()
       ChartSetInteger(0, CHART_KEYBOARD_CONTROL, false);
      }
    SpeedOverlayInit();
+   TVInit();
    SpeedCalClose();
    LiveDragInit();
    bool reopenPlan=false;
@@ -796,6 +798,7 @@ int OnInit()
 void OnDeinit(const int reason)
   {
    LocalDeinit();
+   if(tvEnabled) ObjectsDeleteAll(0,"TN.import.");
    SpeedCalClose();
    PlanStateSave(reason);
    PlanCancel();
@@ -1457,6 +1460,7 @@ void DayDraw()
 
 void OnTick()
   {
+   TVTick();
    ManualSendPoll();
    if(InpSpeedShow || (!MQLInfoInteger(MQL_TESTER) && (InpSpeedCalibration || (TN_Enable && !InpBacktestMode))))
       UpdateSpeed();
@@ -2061,6 +2065,7 @@ void ResetChartView()
    DayConfirmReset();
    g_guardMsgUntil=0;
    SpeedOverlayInit();
+   TVInit();
    RefreshChartDrawings();
    if(reopen) PlanOpen();
    ShowRR();
