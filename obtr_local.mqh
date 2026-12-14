@@ -15,10 +15,12 @@
 //| Own days are kept in MQL5\Files so a restart does not lose them. |
 //| Movement-magnitude context only, not a direction signal.         |
 //+------------------------------------------------------------------+
+#ifndef REPLAY_PEER_ENGINE
 #include "obtr_local_us30.mqh"
 #include "obtr_local_nas.mqh"
 #include "obtr_localhist_us30.mqh"
 #include "obtr_localhist_nas.mqh"
+#endif
 
 double g_lcCoef[];               // 62 coefficients
 double g_lcSeed[];               // research rows, flattened (rows x 60)
@@ -136,7 +138,7 @@ void LocalLoadResearch(bool nas)
       th++;
      }
    // own rows saved by earlier runs
-   g_lcFile = "MambaV9_LocalRows_" + (nas ? "NAS100" : "US30") + "_" + _Symbol + ".csv";
+   g_lcFile = "MambaV9_LocalRows_" + (nas ? "NAS100" : "US30") + "_" + ENGINE_SYMBOL + ".csv";
    ArrayResize(g_lcOwnKey, 0);
    ArrayResize(g_lcOwn, 0);
    int h = FileOpen(g_lcFile, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
@@ -360,7 +362,7 @@ void LocalTick(bool draw=true)
            }
         }
       MqlTick tk[];
-      int n = CopyTicksRange(_Symbol, tk, COPY_TICKS_INFO, (ulong)from * 1000, (ulong)to * 1000 + 999);
+      int n = CopyTicksRange(ENGINE_SYMBOL, tk, COPY_TICKS_INFO, (ulong)from * 1000, (ulong)to * 1000 + 999);
       if(n >= 0)
         {
          long curS = -1;

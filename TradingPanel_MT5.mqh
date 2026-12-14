@@ -158,6 +158,16 @@ void PlanPixelBox(string name,int x,int y,int width,int height,color fill,color 
   }
 
 // Transparent pixels blend with the actual chart, rather than a guessed background color.
+// The native planner and the dual replay canvas use the same geometry and palette.
+const color PLAN_RISK=C'239,68,68', PLAN_REWARD=C'34,197,94';
+const color PLAN_ENTRY=clrWhite, PLAN_STOP=C'251,146,60', PLAN_TARGET=C'74,222,128';
+const int PLAN_RIGHT=65, PLAN_FONT_SIZE=12;
+const uchar PLAN_TINT=55;
+int PlanBoxWidth(long width) {return (int)MathMax(120,MathMin(300,width*0.30));}
+int PlanStroke(bool selected) {return selected ? 3 : 1;}
+uchar PlanOutline(bool active) {return (uchar)(active ? 230 : 140);}
+int PlanLabelOffset(int i) {return 108-i*26;}
+
 void PlanAlphaBox(int slot,string name,int x,int y,int width,int height,color col,bool active)
   {
    if(ObjectFind(0,name)<0 || g_planZoneCanvas[slot].Width()!=width || g_planZoneCanvas[slot].Height()!=height)
@@ -173,10 +183,10 @@ void PlanAlphaBox(int slot,string name,int x,int y,int width,int height,color co
    ObjectSetInteger(0,name,OBJPROP_SELECTED,false);
    ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
    ObjectSetString(0,name,OBJPROP_TOOLTIP,"\n");
-   g_planZoneCanvas[slot].Erase(ColorToARGB(col,55)); // 22% tint; candles and grid remain visible
-   int border=(int)MathMin(active ? 3 : 1,MathMin(width,height));
+   g_planZoneCanvas[slot].Erase(ColorToARGB(col,PLAN_TINT)); // 22% tint; candles and grid remain visible
+   int border=(int)MathMin(PlanStroke(active),MathMin(width,height));
    for(int inset=0;inset<border;inset++)
-      g_planZoneCanvas[slot].Rectangle(inset,inset,width-1-inset,height-1-inset,ColorToARGB(col,(uchar)(active ? 230 : 140)));
+      g_planZoneCanvas[slot].Rectangle(inset,inset,width-1-inset,height-1-inset,ColorToARGB(col,PlanOutline(active)));
    g_planZoneCanvas[slot].Update(false);
   }
 
@@ -197,7 +207,7 @@ void PlanZone(int slot,string name,int left,int right,double entry,double edge,c
 void PlanSegment(string name,int left,int right,double price,color col,bool active,bool editable)
   {
    int y;
-   if(PlanPriceY(price,y)) PlanPixelBox(name,left,y,right-left,active ? 3 : 1,col,col);
+   if(PlanPriceY(price,y)) PlanPixelBox(name,left,y,right-left,PlanStroke(active),col,col);
   }
 double PlanTarget(int side)
   {
@@ -217,19 +227,17 @@ bool PlanMoveTP(int side,double price)
 void PlanDiagram(int i,bool active)
   {
    long width=ChartGetInteger(0,CHART_WIDTH_IN_PIXELS);
-   int total=(int)MathMax(120,MathMin(300,width*0.30));
-   int x1=(int)width-65-total,x2=x1+total; // shared time span for both directions
-   int left=x1,right=x2;
+   int right=(int)width-PLAN_RIGHT,left=right-PlanBoxWidth(width);
    string p=PFX+"plan_"+(i==0 ? "buy_" : "sell_");
    double entry=g_planEntries[i],stop=g_planStops[i];
    double rr=InpPTP ? InpTP3_R : InpManRR;
    bool valid=i==0 ? stop<entry : stop>entry;
    double target=PlanTarget(i);
-   PlanZone(i*2,p+"risk",left,right,entry,stop,C'239,68,68',active);
-   PlanZone(i*2+1,p+"reward",left,right,entry,target,C'34,197,94',active);
-   PlanSegment(p+"enline",left,right,entry,clrWhite,active && (g_planGroup[i] || g_planSelected==0),active);
-   PlanSegment(p+"slline",left,right,stop,C'251,146,60',active && (g_planGroup[i] || g_planSelected==1),active);
-   if(target>0) PlanSegment(p+"target",left,right,target,C'74,222,128',false,false);
+   PlanZone(i*2,p+"risk",left,right,entry,stop,PLAN_RISK,active);
+   PlanZone(i*2+1,p+"reward",left,right,entry,target,PLAN_REWARD,active);
+   PlanSegment(p+"enline",left,right,entry,PLAN_ENTRY,active && (g_planGroup[i] || g_planSelected==0),active);
+   PlanSegment(p+"slline",left,right,stop,PLAN_STOP,active && (g_planGroup[i] || g_planSelected==1),active);
+   if(target>0) PlanSegment(p+"target",left,right,target,PLAN_TARGET,false,false);
    else ObjectDelete(0,p+"target");
    ObjectSetInteger(0,p+"target",OBJPROP_SELECTABLE,false);
    ObjectDelete(0,p+"title");
@@ -273,15 +281,16 @@ double IntegerLotUnit(double step)
    while(b!=0) { long remainder=a%b; a=b; b=remainder; }
    return (double)(scaled/a);
   }
-bool RiskLots(bool buy,double entry,double stop,double budget,double &lots,double &loss,string &why)
+bool RiskLots(bool buy,double entry,double stop,double budget,double &lots,double &loss,string &why,string symbol="")
   {
+   if(symbol=="") symbol=_Symbol;
    lots=0; loss=0; why="";
    if(!MathIsValidNumber(entry) || !MathIsValidNumber(stop) || !MathIsValidNumber(budget) ||
       entry<=0 || stop<=0 || budget<=0 || (buy ? stop>=entry : stop<=entry))
      { why="Entry / SL / risk 無效"; return false; }
-   double minVol=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
-   double maxVol=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
-   double step=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+   double minVol=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MIN);
+   double maxVol=SymbolInfoDouble(symbol,SYMBOL_VOLUME_MAX);
+   double step=SymbolInfoDouble(symbol,SYMBOL_VOLUME_STEP);
    double unit=IntegerLotUnit(step);
    if(!MathIsValidNumber(minVol) || !MathIsValidNumber(maxVol) || minVol<=0 || maxVol<minVol || unit<=0)
      { why="券商手數單位無效"; return false; }
@@ -295,7 +304,7 @@ bool RiskLots(bool buy,double entry,double stop,double budget,double &lots,doubl
      {
       long count=low+(high-low)/2;
       double candidate=count*unit,calculated=0;
-      if(!OrderCalcProfit(side,_Symbol,candidate,entry,stop,calculated) ||
+      if(!OrderCalcProfit(side,symbol,candidate,entry,stop,calculated) ||
          !MathIsValidNumber(calculated) || calculated>=0)
         { why="無法計算 SL 金額"; return false; }
       double candidateLoss=-calculated;
@@ -308,13 +317,16 @@ bool RiskLots(bool buy,double entry,double stop,double budget,double &lots,doubl
    return true;
   }
 
-double PlanPipSize()
+double PlanPipSize(string symbol="",bool nas=false)
   {
    if(InpPlanPipSize>0) return InpPlanPipSize;
-   string symbol=_Symbol;
-   StringToUpper(symbol);
-   if(g_isNas || StringFind(symbol,"US30")>=0 || StringFind(symbol,"DJ30")>=0 || StringFind(symbol,"DOW")>=0) return 1.0;
-   return (_Digits==3 || _Digits==5) ? 10*_Point : _Point;
+   if(symbol=="") { symbol=_Symbol; nas=g_isNas; }
+   string upper=symbol;
+   StringToUpper(upper);
+   if(nas || StringFind(upper,"US30")>=0 || StringFind(upper,"DJ30")>=0 || StringFind(upper,"DOW")>=0) return 1.0;
+   int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
+   double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   return (digits==3 || digits==5) ? 10*point : point;
   }
 
 // Default placement is allowed only before a planning session starts.
@@ -371,28 +383,41 @@ void PlanClear()
       ObjectsDeleteAll(0,PFX+"plan_");
   }
 
+double PlanSpread(string symbol)
+  {
+   MqlTick quote;
+   return InpSpreadStops && SymbolInfoTick(symbol,quote) && quote.ask>quote.bid && quote.bid>0 ? quote.ask-quote.bid : 0;
+  }
+
+string PlanCaption(string symbol,bool nas,bool buy,bool active,double entry,double stop,double spread,
+                   double budget,color &ink,string &why)
+  {
+   double lots,loss,riskEntry,riskStop;
+   SpreadPreviewLevels(buy,entry,stop,spread,riskEntry,riskStop);
+   bool valid=RiskLots(buy,riskEntry,riskStop,budget,lots,loss,why,symbol);
+   if(valid) { double baseLots=lots; valid=DayScaleLots(baseLots,true,lots,why); }
+   ink=valid ? (active ? C'250,204,21' : clrWhite) : C'255,105,120';
+   string text=(active ? "> " : "  ")+(buy ? "▲" : "▼")+StringFormat("  SL %.1f pips  |  ",MathAbs(entry-stop)/PlanPipSize(symbol,nas));
+   return text+(valid ? DoubleToString(lots,0)+" lots" : why);
+  }
+
 void PlanRefresh()
   {
    if(!PlanAvailable() || !g_planMode) { PlanClear(); return; }
    PlanEnsure();
    if(g_planEntry<=0) return;
-   MqlTick quote;
-   double spread=InpSpreadStops && SymbolInfoTick(_Symbol,quote) && quote.ask>quote.bid && quote.bid>0 ? quote.ask-quote.bid : 0;
+   double spread=PlanSpread(_Symbol);
    for(int i=0;i<2;i++)
      {
       bool buy=i==0,active=buy==g_planBuy;
       string side=buy ? "buy_" : "sell_";
       string p=PFX+"plan_"+side;
       PlanDiagram(i,active);
-      double lots,loss,riskEntry,riskStop;
+      color ink;
       string why;
-      SpreadPreviewLevels(buy,g_planEntries[i],g_planStops[i],spread,riskEntry,riskStop);
-      bool valid=RiskLots(buy,riskEntry,riskStop,g_planRisk,lots,loss,why);
-      if(valid) { double baseLots=lots; valid=DayScaleLots(baseLots,true,lots,why); }
-      string text=(active ? "> " : "  ")+(buy ? "▲" : "▼")+StringFormat("  SL %.1f pips  |  ",MathAbs(g_planEntries[i]-g_planStops[i])/PlanPipSize());
-      text+=valid ? DoubleToString(lots,0)+" lots" : why;
-      CardText(p+"status",text,10,108-i*26,12,valid ? (active ? C'250,204,21' : clrWhite) : C'255,105,120',false,true);
-      ObjectSetString(0,p+"status",OBJPROP_TOOLTIP,valid ? "\n" : why);
+      string text=PlanCaption(_Symbol,g_isNas,buy,active,g_planEntries[i],g_planStops[i],spread,g_planRisk,ink,why);
+      CardText(p+"status",text,10,PlanLabelOffset(i),PLAN_FONT_SIZE,ink,false,true);
+      ObjectSetString(0,p+"status",OBJPROP_TOOLTIP,why=="" ? "\n" : why);
      }
   }
 

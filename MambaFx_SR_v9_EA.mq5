@@ -130,38 +130,10 @@ const double BIAS = -2.238638;
 #define MAX_BOXES 100
 #define FONT      "Microsoft YaHei"
 
-// symbol-dependent settings
-bool   g_isNas;
-double g_minPts, g_maxPts;
-int    g_tfSec, g_nAbove, g_nBelow;
-
+#define ENGINE_SYMBOL _Symbol
+#define ENGINE_DIGITS _Digits
+#include "ChartState_MT5.mqh"
 CTrade g_trade;
-MqlRates g_rt[];
-datetime g_tt[]; double g_oo[], g_hh[], g_ll[], g_cc[]; long g_vv[];
-datetime g_lastProcT = 0;
-
-// stores of closed bars: chart bars (5m) + self-built 15m bars
-datetime T5[];  double O5[],  H5[],  L5[],  C5[];
-datetime T15[]; double O15[], H15[], L15[], C15[];
-
-// candidate store
-double   cTop[], cBot[];
-double   g_planSeedTop[2], g_planSeedBot[2]; // primary lower support / upper resistance
-string   g_entryBoxes="",g_entryBoxMode="";
-datetime g_entryBoxAt=0;
-datetime cT[];
-int      cKind[], cSec[];
-
-// drawing
-string   g_all[], g_prov[];
-long     g_objId = 0;
-datetime g_rightT = 0;
-
-// state
-int      g_doneDay = -1;
-int      g_lastProc = -1;
-datetime g_lastBarTime = 0;
-bool     g_live = false;
 bool     g_kbCtrlWas = true;   // chart keyboard control before the EA took the arrow keys
 
 //+------------------------------------------------------------------+
@@ -336,6 +308,12 @@ void DrawBox(datetime tLeft, double top, double bot, color col, int transp, stri
    SetCommon(b);
    if(InpShowLbl && txt != "")
       MakeText(t, g_rightT, (top + bot) / 2.0, txt, col, ANCHOR_RIGHT);
+   if(replayActive)
+     {
+      ObjectSetInteger(0,f,OBJPROP_TIMEFRAMES,OBJ_NO_PERIODS);
+      ObjectSetInteger(0,b,OBJPROP_TIMEFRAMES,OBJ_NO_PERIODS);
+      if(InpShowLbl && txt!="") ObjectSetInteger(0,t,OBJPROP_TIMEFRAMES,OBJ_NO_PERIODS);
+     }
    if(prov)
       Push(g_prov, base);
    else
@@ -359,336 +337,7 @@ void ExtendList(const string &list[])
 // ---------- stores ----------
 // 5m store = the last cap5 closed chart bars up to iConf.
 // 15m store = the last 110 completed 15m buckets built from chart bars (the bucket holding iConf is still in progress, so excluded).
-void BuildStores(const datetime &t[], const double &o[], const double &h[], const double &l[], const double &c[], int iConf)
-  {
-   int cap5 = (int)(24 * 3600 / MathMax(g_tfSec, 60)) + 60;
-   int s5 = MathMax(0, iConf - cap5 + 1);
-   int n5 = iConf - s5 + 1;
-   ArrayResize(T5, n5);
-   ArrayResize(O5, n5);
-   ArrayResize(H5, n5);
-   ArrayResize(L5, n5);
-   ArrayResize(C5, n5);
-   for(int k = 0; k < n5; k++)
-     {
-      T5[k] = t[s5 + k];
-      O5[k] = o[s5 + k];
-      H5[k] = h[s5 + k];
-      L5[k] = l[s5 + k];
-      C5[k] = c[s5 + k];
-     }
-   long tc = (long)t[iConf];
-   datetime curB = (datetime)(tc - tc % 900);
-   datetime bt[];
-   double bo[], bh[], bl[], bc[];
-   int nb = 0;
-   for(int j = iConf; j >= 0; j--)
-     {
-      long tj = (long)t[j];
-      datetime b = (datetime)(tj - tj % 900);
-      if(b == curB)
-         continue;
-      if(nb == 0 || b != bt[nb - 1])
-        {
-         if(nb == 110)
-            break;
-         nb++;
-         ArrayResize(bt, nb);
-         ArrayResize(bo, nb);
-         ArrayResize(bh, nb);
-         ArrayResize(bl, nb);
-         ArrayResize(bc, nb);
-         bt[nb - 1] = b;
-         bo[nb - 1] = o[j];
-         bh[nb - 1] = h[j];
-         bl[nb - 1] = l[j];
-         bc[nb - 1] = c[j];
-        }
-      else
-        {
-         bo[nb - 1] = o[j];
-         bh[nb - 1] = MathMax(bh[nb - 1], h[j]);
-         bl[nb - 1] = MathMin(bl[nb - 1], l[j]);
-        }
-     }
-   ArrayResize(T15, nb);
-   ArrayResize(O15, nb);
-   ArrayResize(H15, nb);
-   ArrayResize(L15, nb);
-   ArrayResize(C15, nb);
-   for(int k = 0; k < nb; k++)
-     {
-      int s = nb - 1 - k;
-      T15[k] = bt[s];
-      O15[k] = bo[s];
-      H15[k] = bh[s];
-      L15[k] = bl[s];
-      C15[k] = bc[s];
-     }
-  }
-
-int FirstIdx(const datetime &arrT[], datetime tmin)
-  {
-   int n = ArraySize(arrT);
-   for(int i = 0; i < n; i++)
-      if(arrT[i] >= tmin)
-         return i;
-   return n;
-  }
-
-// zone of a swing: outer edge = 2nd most extreme 5m wick tip within -30min..+bar+30min, inner edge = median body edge of the bars near that tip
-bool ZoneFor(datetime tb, int sec, int kind, double &top, double &bot)
-  {
-   double tips[];
-   int n = ArraySize(T5);
-   datetime a = tb - 1800, z = tb + sec + 1800;
-   for(int i = 0; i < n; i++)
-      if(T5[i] >= a && T5[i] < z)
-         Push(tips, kind == 1 ? H5[i] : L5[i]);
-   int m = ArraySize(tips);
-   if(m == 0)
-      return false;
-   ArraySort(tips);
-   double outer = (kind == 1) ? (m > 1 ? tips[m - 2] : tips[m - 1]) : (m > 1 ? tips[1] : tips[0]);
-   double bodies[];
-   for(int i = 0; i < n; i++)
-      if(T5[i] >= a && T5[i] < z)
-        {
-         if(kind == 1 && H5[i] >= outer - g_maxPts)
-            Push(bodies, MathMax(O5[i], C5[i]));
-         if(kind == -1 && L5[i] <= outer + g_maxPts)
-            Push(bodies, MathMin(O5[i], C5[i]));
-        }
-   if(kind == 1)
-     {
-      double inner = ArraySize(bodies) > 0 ? Median(bodies) : outer - g_minPts;
-      inner = MathMax(MathMin(inner, outer - g_minPts), outer - g_maxPts);
-      top = outer;
-      bot = inner;
-     }
-   else
-     {
-      double inner = ArraySize(bodies) > 0 ? Median(bodies) : outer + g_minPts;
-      inner = MathMin(MathMax(inner, outer + g_minPts), outer + g_maxPts);
-      top = inner;
-      bot = outer;
-     }
-   return true;
-  }
-
-void AddCand(double tp, double bt, datetime t, int kind, int sec)
-  {
-   Push(cTop, tp);
-   Push(cBot, bt);
-   Push(cT, t);
-   Push(cKind, kind);
-   Push(cSec, sec);
-  }
-
-void AddSwings(const datetime &aT[], const double &aH[], const double &aL[], int k, int sec, int i0)
-  {
-   int n = ArraySize(aT);
-   if(n - i0 <= 3)
-      return;
-   for(int i = i0; i <= n - 2; i++)
-     {
-      int lo = MathMax(i0, i - k);
-      int hi = MathMin(n - 1, i + k);
-      bool isH = true, isL = true;
-      for(int j = lo; j <= hi; j++)
-        {
-         if(aH[j] > aH[i])
-            isH = false;
-         if(aL[j] < aL[i])
-            isL = false;
-        }
-      double tp, bt;
-      if(isH && ZoneFor(aT[i], sec, 1, tp, bt))
-         AddCand(tp, bt, aT[i], 1, sec);
-      if(isL && ZoneFor(aT[i], sec, -1, tp, bt))
-         AddCand(tp, bt, aT[i], -1, sec);
-     }
-  }
-
-// ---------- compute + draw ----------
-void Compute(bool prov, datetime nowT)
-  {
-   g_entryBoxes=""; g_entryBoxMode=prov ? "provisional" : "frozen"; g_entryBoxAt=TimeCurrent();
-   int n5 = ArraySize(T5), n15 = ArraySize(T15);
-   int i05 = FirstIdx(T5, nowT - 86400);
-   int i15 = FirstIdx(T15, nowT - 86400);
-   // median 15m range of the last 64 bars
-   double rng[];
-   for(int i = MathMax(0, n15 - 64); i < n15; i++)
-      Push(rng, H15[i] - L15[i]);
-   if(ArraySize(rng) == 0)
-      return;
-   double med = Median(rng);
-   if(!(med > 0) || n5 - i05 <= 30)
-      return;
-   double last = C5[n5 - 1];
-   ArrayResize(cTop, 0);
-   ArrayResize(cBot, 0);
-   ArrayResize(cT, 0);
-   ArrayResize(cKind, 0);
-   ArrayResize(cSec, 0);
-   AddSwings(T15, H15, L15, 2, 900, i15);
-   AddSwings(T5, H5, L5, 3, 300, i05);
-   int nC = ArraySize(cT);
-
-   // dedupe: newest first (15m before 5m on ties); an overlapping older zone is absorbed and counts as a stacked swing
-   double keys[];
-   ArrayResize(keys, nC);
-   for(int i = 0; i < nC; i++)
-      keys[i] = (double)cT[i] * 2.0 + (cSec[i] == 900 ? 1.0 : 0.0);
-   int idx[];
-   SortIdxDesc(keys, idx);
-   double kT[], kB[];
-   datetime kTime[];
-   int kKind[], kSec[], kClS[], kClA[];
-   for(int q = 0; q < nC; q++)
-     {
-      int i = idx[q];
-      double tp = cTop[i], bt = cBot[i];
-      int kd = cKind[i];
-      bool absorbed = false;
-      for(int z = 0; z < ArraySize(kT); z++)
-         if(MathMin(tp, kT[z]) - MathMax(bt, kB[z]) > -1.0)
-           {
-            absorbed = true;
-            kClA[z]++;
-            if(kd == kKind[z])
-               kClS[z]++;
-           }
-      if(!absorbed)
-        {
-         Push(kT, tp);
-         Push(kB, bt);
-         Push(kTime, cT[i]);
-         Push(kKind, kd);
-         Push(kSec, cSec[i]);
-         Push(kClS, 1);
-         Push(kClA, 1);
-        }
-     }
-   int nk = ArraySize(kT);
-
-   // 3h / 24h extremes of the 5m bars
-   bool has3 = false;
-   double hi3 = 0, lo3 = 0, hi24 = H5[i05], lo24 = L5[i05];
-   for(int i = i05; i < n5; i++)
-     {
-      hi24 = MathMax(hi24, H5[i]);
-      lo24 = MathMin(lo24, L5[i]);
-      if(T5[i] >= nowT - 3 * 3600)
-        {
-         hi3 = has3 ? MathMax(hi3, H5[i]) : H5[i];
-         lo3 = has3 ? MathMin(lo3, L5[i]) : L5[i];
-         has3 = true;
-        }
-     }
-
-   double dist[], score[];
-   ArrayResize(dist, nk);
-   ArrayResize(score, nk);
-   double f[11];
-   for(int z = 0; z < nk; z++)
-     {
-      double tp = kT[z], bt = kB[z];
-      datetime tz0 = kTime[z];
-      int kd = kKind[z];
-      double d = ((tp + bt) / 2.0 - last) / med;
-      dist[z] = d;
-      double age = (double)(nowT - tz0) / 3600.0;
-      double tol = 0.25 * (tp - bt);
-      bool brk = false, prevTouch = false;
-      double brkAge = 99.0;
-      int ev = 0;
-      for(int i = 0; i < n15; i++)
-        {
-         datetime t15 = T15[i];
-         if(t15 > tz0 + 900)
-           {
-            double c15 = C15[i];
-            if(!brk && (kd == 1 ? c15 > tp : c15 < bt))
-              {
-               brk = true;
-               brkAge = (double)(nowT - t15 - 900) / 3600.0;
-              }
-            bool touch = H15[i] >= bt - tol && L15[i] <= tp + tol;
-            if(touch && !prevTouch)
-               ev++;
-            prevTouch = touch;
-           }
-        }
-      bool ext3 = has3 && (kd == 1 ? (tp >= hi3 - 0.000000001 || MathAbs(tp - hi3) <= 0.25 * med)
-                                   : (bt <= lo3 + 0.000000001 || MathAbs(bt - lo3) <= 0.25 * med));
-      bool ext24 = kd == 1 ? (tp >= hi24 - 0.000000001 || MathAbs(tp - hi24) <= 0.25 * med)
-                           : (bt <= lo24 + 0.000000001 || MathAbs(bt - lo24) <= 0.25 * med);
-      double ad = MathAbs(d);
-      f[0]  = ad < 2 ? 1.0 : 0.0;
-      f[1]  = (ad >= 2 && ad < 5) ? 1.0 : 0.0;
-      f[2]  = MathLog(1 + age);
-      f[3]  = brk ? 0.0 : 1.0;
-      f[4]  = MathMin(ev, 4) * 1.0;
-      f[5]  = ext3 ? 1.0 : 0.0;
-      f[6]  = ext24 ? 1.0 : 0.0;
-      f[7]  = kSec[z] == 900 ? 1.0 : 0.0;
-      f[8]  = MathMin(kClS[z], 5) * 1.0;
-      f[9]  = MathMin(kClA[z], 6) * 1.0;
-      f[10] = (brk && brkAge < 2) ? 1.0 : 0.0;
-      double s = BIAS;
-      for(int m = 0; m < 11; m++)
-         s += (f[m] - MU[m]) / SD[m] * WT[m];
-      score[z] = 1.0 / (1.0 + MathExp(-s));
-     }
-
-   ArrayInitialize(g_planSeedTop,0); ArrayInitialize(g_planSeedBot,0);
-   // pick the best nAbove boxes above price and the best nBelow boxes below price (within the distance limit)
-   int picked[];
-   for(int sd0 = 0; sd0 < 2; sd0++)
-     {
-      int kmax = sd0 == 0 ? g_nAbove : g_nBelow;
-      for(int r = 1; r <= kmax; r++)
-        {
-         int bz = -1;
-         double bs = -1.0;
-         for(int z = 0; z < nk; z++)
-           {
-            bool isAbove = dist[z] > 0;
-            if((sd0 == 0 ? isAbove : !isAbove) && MathAbs(dist[z]) < InpMaxDist && !Includes(picked, z) && score[z] > bs)
-              {
-               bs = score[z];
-               bz = z;
-              }
-           }
-         if(bz < 0)
-            continue;
-         Push(picked, bz);
-         if(r==1)
-           {
-            int planSide=sd0; // BUY uses upper box; SELL uses lower box.
-            g_planSeedTop[planSide]=kT[bz];
-            g_planSeedBot[planSide]=kB[bz];
-           }
-         color col = r == 1 ? InpCol1 : r == 2 ? InpCol2 : InpCol3;
-         int tr = r == 1 ? InpTr1 : r == 2 ? InpTr2 : InpTr3;
-         string txt = (sd0 == 0 ? "上#" : "下#") + IntegerToString(r) + " " + DoubleToString(MathRound(bs * 100), 0) + "% "
-                      + DoubleToString(kB[bz], _Digits) + "-" + DoubleToString(kT[bz], _Digits);
-         if(g_entryBoxes!="") g_entryBoxes+=";";
-         g_entryBoxes+=(sd0==0 ? "upper" : "lower")+IntegerToString(r)+","+DoubleToString(kB[bz],_Digits)+","+DoubleToString(kT[bz],_Digits)+","+DoubleToString(bs*100,2);
-         DrawBox(kTime[bz], kT[bz], kB[bz], col, tr, txt, prov, false);
-        }
-     }
-
-   if(InpShowAll)
-      for(int z = 0; z < nk; z++)
-         if(MathAbs(dist[z]) < InpMaxDist && !Includes(picked, z))
-           {
-            DrawBox(kTime[z], kT[z], kB[z], InpColFaint, InpTrFaint, DoubleToString(MathRound(score[z] * 100), 0) + "%", prov, true);
-           }
-  }
-
+#include "ZoneEngine_MT5.mqh"
 int CountOpen()
   {
    int n = 0;
@@ -704,23 +353,6 @@ int CountOpen()
   }
 
 // per closed bar: freeze the day's boxes at the freeze time
-void ProcessBar(int i, const datetime &t[], const double &o[], const double &h[], const double &l[], const double &c[])
-  {
-   datetime closeT = t[i] + g_tfSec;
-   int dk = DayKey(t[i]);
-   datetime frz = FreezeTs(t[i]);
-
-   if(!InpLiveMode && closeT >= frz && closeT - g_tfSec < frz && dk != g_doneDay)
-     {
-      if(!InpKeepHist)
-         DeleteList(g_all);
-      DeleteList(g_prov);
-      BuildStores(t, o, h, l, c, i);
-      Compute(false, closeT);
-      g_doneDay = dk;
-     }
-  }
-
 void ResetAll()
   {
    ObjectsDeleteAll(0, PFX);
@@ -751,11 +383,13 @@ void ResetAll()
 #include "PriceTape_MT5.mqh"
 #include "TVDrawings_MT5.mqh"
 
+#include "DualReplay_MT5.mqh"
 int OnInit()
   {
    if(!MathIsValidNumber(InpLowLotsPct) || InpLowLotsPct<=0 || InpLowLotsPct>100 ||
       !MathIsValidNumber(InpMidLotsPct) || InpMidLotsPct<=0 || InpMidLotsPct>100)
      { Print("LOW / MID 手數比例必須大於 0 且不超過 100"); return INIT_PARAMETERS_INCORRECT; }
+   if(!ReplayInit()) return INIT_PARAMETERS_INCORRECT;
    g_isNas = StringFind(_Symbol, "NAS") >= 0 || StringFind(_Symbol, "USTEC") >= 0 || StringFind(_Symbol, "NDX") >= 0 || StringFind(_Symbol, "100") >= 0;
    g_minPts = InpMinPts > 0 ? InpMinPts : (g_isNas ? 4.0 : 6.0);
    g_maxPts = InpMaxPts > 0 ? InpMaxPts : (g_isNas ? 12.0 : 14.0);
@@ -784,6 +418,7 @@ int OnInit()
      }
    SpeedOverlayInit();
    TVInit();
+   ReplayStart();
    SpeedCalClose();
    LiveDragInit();
    bool reopenPlan=false;
@@ -797,6 +432,8 @@ int OnInit()
 
 void OnDeinit(const int reason)
   {
+   ReplayRestore();
+   ReplayClear();
    LocalDeinit();
    if(tvEnabled) ObjectsDeleteAll(0,"TN.import.");
    SpeedCalClose();
@@ -885,6 +522,7 @@ void SyncLevel(const string name, ulong ticket, bool isBuy, bool isSL, double po
 // risk:reward label at the entry price of the newest position, updated every tick
 void ShowRR()
   {
+   if(replayActive && replayW>0) return;
    string nm = PFX + "rr";
    ulong best = 0;
    for(int k = PositionsTotal() - 1; k >= 0; k--)
@@ -927,6 +565,7 @@ void ShowRR()
 
 void SyncLines()
   {
+   if(replayActive && replayW>0) return;
    if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE))
       return;
    for(int k = PositionsTotal() - 1; k >= 0; k--)
@@ -1087,317 +726,8 @@ datetime ETToSrv(datetime et)
    return utc + InpSrvGmt * 3600;
   }
 
-int    g_dKey[];       // yyyymmdd (ET) of every day already computed
-bool   g_dOk[];
-double g_dLB[], g_dLO[];
-int    g_dayDoneKey = 0;
-bool   g_dayFromTbl = false;   // value looked up from the python research table ("T")
-int    g_tK[];                 // research table: yyyymmdd -> percentile
-double g_tP[];
-double g_sLB[], g_sLO[];       // research seeds: previous 60 days at the 2026-10-07 cut
-#define OBTR_FWD_KEY 20261008   // first forward day; from here the seeds + own days form the 60-day window
-string g_dayState = "PENDING";
-double g_dayPct = EMPTY_VALUE;
-
-// -1 = M1 history not available (retry later), 0 = no usable data that day, 1 = ok
-int DayCompute(int y, int m, int d, double &bar12, double &ovn)
-  {
-   MqlDateTime q;
-   ZeroMemory(q);
-   q.year = y;
-   q.mon = m;
-   q.day = d;
-   q.hour = 9;
-   q.min = 30;
-   datetime openET = StructToTime(q);
-   datetime openSrv = ETToSrv(openET);
-   datetime startSrv = ETToSrv(openET - 55800);       // previous calendar day 18:00 ET
-   MqlRates r[];
-   int n = CopyRates(_Symbol, PERIOD_M1, startSrv, openSrv - 1, r);
-   if(n < 0)
-      return -1;
-   if(n < 62 || r[n - 1].time < openSrv - 300)
-      return 0;
-   double sum = 0;
-   for(int g = 0; g < 12; g++)
-     {
-      double gh = -DBL_MAX, gl = DBL_MAX;
-      for(int k = 0; k < 5; k++)
-        {
-         int ix = n - 60 + g * 5 + k;
-         gh = MathMax(gh, r[ix].high);
-         gl = MathMin(gl, r[ix].low);
-        }
-      sum += gh - gl;
-     }
-   bar12 = sum / 12.0;
-   double s1 = 0, s2 = 0;
-   int nn = 0;
-   for(int i = 1; i < n; i++)
-     {
-      double df = r[i].close - r[i - 1].close;
-      s1 += df;
-      s2 += df * df;
-      nn++;
-     }
-   if(nn < 2)
-      return 0;
-   ovn = MathSqrt(MathMax(s2 / nn - (s1 / nn) * (s1 / nn), 0.0));
-   return (bar12 > 0 && ovn > 0) ? 1 : 0;
-  }
-
-int DayIdx(int key)
-  {
-   for(int i = 0; i < ArraySize(g_dKey); i++)
-      if(g_dKey[i] == key)
-         return i;
-   return -1;
-  }
-
-void DayLoadResearch(bool nas)
-  {
-   ArrayResize(g_tK, 0);
-   ArrayResize(g_tP, 0);
-   string rows[];
-   int n = StringSplit(nas ? ObtrDayTblNAS() : ObtrDayTblUS30(), ',', rows);
-   for(int i = 0; i < n; i++)
-     {
-      string kv[];
-      if(StringSplit(rows[i], ':', kv) == 2)
-        {
-         Push(g_tK, (int)StringToInteger(kv[0]));
-         Push(g_tP, StringToDouble(kv[1]));
-        }
-     }
-   string lb[], lo[];
-   int nb = StringSplit(nas ? ObtrSeedLbNAS() : ObtrSeedLbUS30(), ',', lb);
-   int no = StringSplit(nas ? ObtrSeedLoNAS() : ObtrSeedLoUS30(), ',', lo);
-   ArrayResize(g_sLB, nb);
-   ArrayResize(g_sLO, no);
-   for(int i = 0; i < nb; i++)
-      g_sLB[i] = StringToDouble(lb[i]);
-   for(int i = 0; i < no; i++)
-      g_sLO[i] = StringToDouble(lo[i]);
-   PrintFormat("[Mamba] OBTR research data %s: %d table days, %d/%d seed days", nas ? "NAS100" : "US30", ArraySize(g_tK), nb, no);
-  }
-
-int TblIdx(int key)
-  {
-   int lo = 0, hi = ArraySize(g_tK) - 1;
-   while(lo <= hi)
-     {
-      int mid = (lo + hi) / 2;
-      if(g_tK[mid] == key)
-         return mid;
-      if(g_tK[mid] < key)
-         lo = mid + 1;
-      else
-         hi = mid - 1;
-     }
-   return -1;
-  }
-
-void DaySet(string st, double pct, bool tbl)
-  {
-   if(g_dayState!=st) DayConfirmReset();
-   g_dayState = st;
-   g_dayPct = pct;
-   g_dayFromTbl = tbl;
-  }
-
-string DayGroup(double pct) { return pct >= 200.0 / 3.0 ? "HIGH" : (pct >= 100.0 / 3.0 ? "MID" : "LOW"); }
-
-// make sure every weekday from 'fromKeyMid' (ET midnight) up to today is in the own-computed store
-void DayFill(datetime fromMid, datetime toMid)
-  {
-   for(datetime dd = fromMid; dd <= toMid; dd += 86400)
-     {
-      MqlDateTime x;
-      TimeToStruct(dd, x);
-      if(x.day_of_week == 0 || x.day_of_week == 6)
-         continue;
-      int k = x.year * 10000 + x.mon * 100 + x.day;
-      if(DayIdx(k) >= 0)
-         continue;
-      double b12 = 0, ov = 0;
-      int rc = DayCompute(x.year, x.mon, x.day, b12, ov);
-      if(rc < 0)
-         continue;                                      // retry on a later bar
-      Push(g_dKey, k);
-      Push(g_dOk, rc == 1);
-      Push(g_dLB, rc == 1 ? MathLog(b12) : 0.0);
-      Push(g_dLO, rc == 1 ? MathLog(ov) : 0.0);
-     }
-  }
-
-// percentile of today's (lb, lo) against a 60-day window (population z-scores, python definition)
-double DayPctOf(const double &wb[], const double &wo[], double lbT, double loT)
-  {
-   double mb = 0, mo = 0;
-   for(int i = 0; i < 60; i++)
-     {
-      mb += wb[i];
-      mo += wo[i];
-     }
-   mb /= 60.0;
-   mo /= 60.0;
-   double sb = 0, so = 0;
-   for(int i = 0; i < 60; i++)
-     {
-      sb += (wb[i] - mb) * (wb[i] - mb);
-      so += (wo[i] - mo) * (wo[i] - mo);
-     }
-   sb = MathSqrt(sb / 60.0);
-   so = MathSqrt(so / 60.0);
-   if(sb <= 0 || so <= 0)
-      return EMPTY_VALUE;
-   double score = ((lbT - mb) / sb + (loT - mo) / so) / 2.0;
-   double lt = 0, eq = 0;
-   for(int i = 0; i < 60; i++)
-     {
-      double comp = ((wb[i] - mb) / sb + (wo[i] - mo) / so) / 2.0;
-      if(comp < score)
-         lt += 1.0;
-      else if(comp == score)
-         eq += 1.0;
-     }
-   return (lt + 0.5 * eq) / 60.0 * 100.0;
-  }
-
-datetime KeyToMid(int key)
-  {
-   MqlDateTime q;
-   ZeroMemory(q);
-   q.year = key / 10000;
-   q.mon = (key / 100) % 100;
-   q.day = key % 100;
-   return StructToTime(q);
-  }
-
-void DayUpdate(datetime at=0)
-  {
-   datetime nowET = SrvToET(at>0 ? at : TimeCurrent());
-   MqlDateTime t;
-   TimeToStruct(nowET, t);
-   int key = t.year * 10000 + t.mon * 100 + t.day;
-   if(g_dayDoneKey == key)
-      return;
-   if(t.hour * 60 + t.min < 570)                        // before 09:30 ET: needs the 09:29 minute
-     {
-      DaySet("PENDING", EMPTY_VALUE, false);
-      return;
-     }
-   if(t.day_of_week == 0 || t.day_of_week == 6)
-     {
-      DaySet("N/A", EMPTY_VALUE, false);
-      g_dayDoneKey = key;
-      return;
-     }
-   datetime midET = nowET - nowET % 86400;
-
-   // 1) research table (python, causal 60-day definition) for every session up to the data cut
-   int ti = TblIdx(key);
-   if(ti >= 0)
-     {
-      DaySet(DayGroup(g_tP[ti]), g_tP[ti], true);
-      g_dayDoneKey = key;
-      return;
-     }
-
-   // 2) forward days: window = research seeds (60 days at the cut) followed by this broker's own forward days
-   if(key >= OBTR_FWD_KEY && ArraySize(g_sLB) == 60 && ArraySize(g_sLO) == 60)
-     {
-      DayFill(KeyToMid(OBTR_FWD_KEY), midET);
-      int di = DayIdx(key);
-      if(di < 0)
-        {
-         DaySet("N/A", EMPTY_VALUE, false);              // today's M1 data not ready yet; try again next bar
-         return;
-        }
-      g_dayDoneKey = key;
-      if(!g_dOk[di])
-        {
-         DaySet("N/A", EMPTY_VALUE, false);
-         return;
-        }
-      double allB[], allO[], keys[];
-      int ids[];
-      for(int i = 0; i < ArraySize(g_dKey); i++)
-         if(g_dOk[i] && g_dKey[i] >= OBTR_FWD_KEY && g_dKey[i] < key)
-           {
-            Push(keys, (double)g_dKey[i]);
-            Push(ids, i);
-           }
-      int ord[];
-      SortIdxDesc(keys, ord);                           // newest first
-      int nf = ArraySize(ord);
-      for(int i = 0; i < 60; i++)
-        {
-         Push(allB, g_sLB[i]);
-         Push(allO, g_sLO[i]);
-        }
-      for(int i = nf - 1; i >= 0; i--)                  // append forward days oldest -> newest
-        {
-         Push(allB, g_dLB[ids[ord[i]]]);
-         Push(allO, g_dLO[ids[ord[i]]]);
-        }
-      int na = ArraySize(allB);
-      double wb[60], wo[60];
-      for(int i = 0; i < 60; i++)
-        {
-         wb[i] = allB[na - 60 + i];
-         wo[i] = allO[na - 60 + i];
-        }
-      double pct = DayPctOf(wb, wo, g_dLB[di], g_dLO[di]);
-      if(pct == EMPTY_VALUE)
-         DaySet("N/A", EMPTY_VALUE, false);
-      else
-         DaySet(DayGroup(pct), pct, false);
-      return;
-     }
-
-   // 3) a day before the cut that is not in the research table: use this broker's own 60 previous days
-   DayFill(midET - (datetime)InpDayLb * 86400, midET);
-   int di = DayIdx(key);
-   if(di < 0)
-     {
-      DaySet("N/A", EMPTY_VALUE, false);
-      return;
-     }
-   g_dayDoneKey = key;
-   if(!g_dOk[di])
-     {
-      DaySet("N/A", EMPTY_VALUE, false);
-      return;
-     }
-   double keys[];
-   int ids[];
-   for(int i = 0; i < ArraySize(g_dKey); i++)
-      if(g_dOk[i] && g_dKey[i] < key)
-        {
-         Push(keys, (double)g_dKey[i]);
-         Push(ids, i);
-        }
-   if(ArraySize(keys) < 60)
-     {
-      DaySet("WARM-UP", EMPTY_VALUE, false);
-      return;
-     }
-   int ord[];
-   SortIdxDesc(keys, ord);
-   double wb[60], wo[60];
-   for(int i = 0; i < 60; i++)
-     {
-      wb[i] = g_dLB[ids[ord[i]]];
-      wo[i] = g_dLO[ids[ord[i]]];
-     }
-   double pct = DayPctOf(wb, wo, g_dLB[di], g_dLO[di]);
-   if(pct == EMPTY_VALUE)
-      DaySet("N/A", EMPTY_VALUE, false);
-   else
-      DaySet(DayGroup(pct), pct, false);
-  }
-
+#define OBTR_FWD_KEY 20261008
+#include "DayEngine_MT5.mqh"
 void DayCell(string nm, int x, int y, int w, string txt, color bg, color fg, string tip)
   {
    string r = PFX + nm + "_bg", l = PFX + nm + "_tx";
@@ -1435,32 +765,12 @@ bool DayIsNas()
    return g_isNas;
   }
 
-void DayDraw()
-  {
-   bool nas = DayIsNas();
-   string st = g_dayState;
-   string v1 = st + (st == "LOW" ? " [SHADOW]" : "") + (g_dayPct == EMPTY_VALUE ? "" : " " + DoubleToString(g_dayPct, 0) + (g_dayFromTbl ? " T" : ""));
-   color bg1 = st == "HIGH" ? C'255,152,0' : (st == "MID" ? C'93,123,154' : (st == "LOW" ? C'59,66,82' : C'58,58,58'));
-   color fg1 = st == "HIGH" ? clrBlack : clrWhite;
-   bool risk = st == "LOW";
-   string v2 = risk ? "HIGH STOP-RISK" : ((st == "HIGH" || st == "MID") ? "NORMAL" : "N/A");
-   string note = "Historical / Seen Data - Not Validated Forward Filter.";
-   string tip = nas
-                ? note + " NAS100 is a SHADOW / UNVALIDATED port of the US30 rule: the thresholds are the US30 frozen ones, there is no forward validation yet, and T = python research table; forward days use the research seeds plus this broker's M1 data."
-                : note + " Observed stop rate of OBTR trades: Low Day ~57%, Mid ~40%, High ~36%. T = python research table.";
-   bool fwd = SrvToET(TimeCurrent()) >= D'2026.10.08 00:00';
-   string hv = (fwd ? "FORWARD" : "SEEN DATA") + " | " + (nas ? "NAS100 UNVALIDATED" : "US30");
-   DayCell("dk0", 10, 50, 90, "OBTR", C'19,23,34', clrWhite, "");
-   DayCell("dv0", 100, 50, 200, hv, C'19,23,34', fwd ? C'105,240,174' : C'255,213,79', "");
-   DayCell("dk1", 10, 76, 90, "DAY", C'30,34,45', C'178,181,190', "");
-   DayCell("dv1", 100, 76, 200, v1, bg1, fg1, tip);
-   DayCell("dk2", 10, 102, 90, "DAY RISK", C'30,34,45', C'178,181,190', "");
-   DayCell("dv2", 100, 102, 200, v2, risk ? C'198,40,40' : C'58,58,58', clrWhite, tip);
-  }
+#include "DayRows_MT5.mqh"
 
 void OnTick()
   {
-   TVTick();
+
+   if(!replayActive) TVTick();
    ManualSendPoll();
    if(InpSpeedShow || (!MQLInfoInteger(MQL_TESTER) && (InpSpeedCalibration || (TN_Enable && !InpBacktestMode))))
       UpdateSpeed();
@@ -1481,52 +791,13 @@ void OnTick()
    if(InpDragLines)
       SyncLines();
    RefreshChartDrawings();
+   ReplayTick();
   }
 
 // Rebuild chart objects without running orders, exits or journal scans.
 void RefreshChartDrawings()
   {
-   datetime cur = iTime(_Symbol, _Period, 0);
-   if(cur == g_lastBarTime)
-      return;
-
-   int n = CopyRates(_Symbol, _Period, 0, 6000, g_rt);   // oldest -> newest, last = forming bar
-   if(n < 50)
-      return;
-   ArrayResize(g_tt, n);
-   ArrayResize(g_oo, n);
-   ArrayResize(g_hh, n);
-   ArrayResize(g_ll, n);
-   ArrayResize(g_cc, n);
-   ArrayResize(g_vv, n);
-   for(int k = 0; k < n; k++)
-     {
-      g_tt[k] = g_rt[k].time;
-      g_oo[k] = g_rt[k].open;
-      g_hh[k] = g_rt[k].high;
-      g_ll[k] = g_rt[k].low;
-      g_cc[k] = g_rt[k].close;
-      g_vv[k] = g_rt[k].tick_volume;
-     }
-   int last = n - 1, iConf = last - 1;
-   g_rightT = g_tt[last] + 3 * g_tfSec;
-
-   for(int i = 0; i <= iConf; i++)
-      if(g_tt[i] > g_lastProcT)
-        {
-         ProcessBar(i, g_tt, g_oo, g_hh, g_ll, g_cc);
-         g_lastProcT = g_tt[i];
-        }
-
-   g_lastBarTime = cur;
-   datetime nowT = g_tt[last] + g_tfSec;
-   bool doProv = InpLiveMode || (DayKey(g_tt[last]) != g_doneDay && nowT < FreezeTs(g_tt[last]));
-   if(doProv)
-     {
-      DeleteList(g_prov);
-      BuildStores(g_tt, g_oo, g_hh, g_ll, g_cc, iConf);
-      Compute(true, nowT);
-     }
+#include "ChartBars_MT5.mqh"
    if(InpDayShow && !(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)))
      {
       DayUpdate();
@@ -1924,7 +1195,7 @@ void GuardMessage(string txt, color col)
       ObjectCreate(0, nm, OBJ_LABEL, 0, 0, 0);
       ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_LEFT_UPPER);
       ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, 12);
-      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, 160);   // below the OBTR / DAY / DAY RISK / LOCAL panel
+      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, replayActive ? 181 : 160);   // below the OBTR / DAY / DAY RISK / LOCAL panel
       ObjectSetString(0, nm, OBJPROP_FONT, "Microsoft YaHei UI Bold");
       ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 12);
       SetCommon(nm);
@@ -2002,6 +1273,7 @@ int EaCharts(long &ids[])
 
 void ActiveBanner(bool on, string txt = "")
   {
+   if(replayActive && replayW>0) return;
    string name=PFX+"active";
    if(!on)
      { ObjectDelete(0,name); ChartRedraw(); return; }
@@ -2013,6 +1285,7 @@ void ActiveBanner(bool on, string txt = "")
 // this chart is where the keys arrive: show it here, hide it on the other EA charts
 void MarkActive()
   {
+   if(replayActive && replayW>0) return;
    ActiveBanner(true, "▶ 鍵盤操作中：" + _Symbol);
    long ids[];
    int n = EaCharts(ids);
@@ -2066,6 +1339,7 @@ void ResetChartView()
    g_guardMsgUntil=0;
    SpeedOverlayInit();
    TVInit();
+   if(replayActive) {feeds[0].Init(_Symbol); feeds[1].Init(InpReplayPeer);for(int pane=0;pane<2;pane++) planners[pane].Init(feeds[pane]);}
    RefreshChartDrawings();
    if(reopen) PlanOpen();
    ShowRR();
@@ -2102,6 +1376,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
    if(!InpKeys)
      { if(key=='P' && !isRepeat) GuardMessage("P 未啟用：請先開啟鍵盤操作",clrTomato); return; }
+   if(ReplayKey(key,isRepeat)) return;
    if(InpChartSwitch && (key == 37 || key == 39))
      {
       if(!isRepeat)
@@ -2185,3 +1460,5 @@ void ResetLateState()
 // TradingNote journal (inputs appear at the end of the input list)
 #include "TradingNote_MT5.mqh"
 #include "obtr_local.mqh"
+#include "ReplayPeer_MT5.mqh"
+#include "ReplayView_MT5.mqh"

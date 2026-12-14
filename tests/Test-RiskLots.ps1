@@ -18,11 +18,17 @@ public static class RiskProbe {
  static double MathRound(double v){return Math.Round(v,MidpointRounding.AwayFromZero);}
  static double MathCeil(double v){return Math.Ceiling(v);}
  static double MathFloor(double v){return Math.Floor(v);}
- static double SymbolInfoDouble(string symbol,int field){return field==0?Min:field==1?Max:Step;}
+ static double SymbolInfoDouble(string symbol,int field){
+  if(symbol=="PEER") return field==SYMBOL_VOLUME_MAX?14:2;
+  if(symbol!=_Symbol) throw new ArgumentException("Unexpected volume symbol: "+symbol);
+  return field==SYMBOL_VOLUME_MIN?Min:field==SYMBOL_VOLUME_MAX?Max:Step;
+ }
  static bool OrderCalcProfit(ENUM_ORDER_TYPE side,string symbol,double volume,double entry,double stop,out double loss){
   Calls++;
   // Broker-style cent rounding: 0.01 lot at 30.04 points gives 0.30, but 10 lots gives 300.40.
-  loss=Invalid?double.NaN:-Math.Round(volume*Math.Abs(entry-stop),2,MidpointRounding.AwayFromZero);
+  if(symbol!=_Symbol && symbol!="PEER") throw new ArgumentException("Unexpected profit symbol: "+symbol);
+  double valuePerPoint=symbol=="PEER"?3:1;
+  loss=Invalid?double.NaN:-Math.Round(volume*Math.Abs(entry-stop)*valuePerPoint,2,MidpointRounding.AwayFromZero);
   return !Fail;
  }
 "@
@@ -55,4 +61,11 @@ foreach($failure in @('Fail','Invalid')) {
  if([RiskProbe]::RiskLots($true,52000,51950,300,[ref]$lots,[ref]$loss,[ref]$why) -or $lots -ne 0 -or $loss -ne 0){throw 'Calculation failure accepted'}
  [RiskProbe]::Fail=$false;[RiskProbe]::Invalid=$false
 }
-Write-Output "PASS: $checks production RiskLots scenarios, rounded broker losses, largest safe integer volume, both sides, budget exhaustion and calculation failure."
+# Same 20-point SL and budget. The peer pays 3 per point and trades in steps of 2.
+# A primary-symbol step would give 5 peer lots. A primary-symbol loss would give 14.
+$ok=[RiskProbe]::RiskLots($true,52000,51980,310,[ref]$lots,[ref]$loss,[ref]$why)
+if(!$ok -or $lots -ne 15 -or $loss -ne 300){throw "Primary preview: lots=$lots loss=$loss reason=$why"}
+$ok=[RiskProbe]::RiskLots($true,52000,51980,310,[ref]$lots,[ref]$loss,[ref]$why,'PEER')
+if(!$ok -or $lots -ne 4 -or $loss -ne 240){throw "Peer preview: lots=$lots loss=$loss reason=$why"}
+$checks++
+Write-Output "PASS: $checks production RiskLots scenarios, per-symbol volume and profit, rounded broker losses, largest safe integer volume, both sides, budget exhaustion and calculation failure."

@@ -30,7 +30,7 @@ public static class PlanResetProbe {
 '@
 Add-Type -TypeDefinition ($shim+$helpers+'}')
 # The box picker must bind upper to BUY (0), lower to SELL (1).
-if(!$ea.Contains('int planSide=sd0;')){throw 'Upper/lower seed mapping is reversed'}
+if(![IO.File]::ReadAllText((Join-Path $root 'ZoneEngine_MT5.mqh')).Contains('int planSide=sd0;')){throw 'Upper/lower seed mapping is reversed'}
 [PlanResetProbe]::g_planSeedTop=[double[]]@(1100,920)
 [PlanResetProbe]::g_planSeedBot=[double[]]@(1080,900)
 [PlanResetProbe]::PlanEnsure()

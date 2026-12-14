@@ -1,0 +1,52 @@
+// Same models, independent symbol history. No order entry or native chart objects.
+#undef ENGINE_SYMBOL
+#undef ENGINE_DIGITS
+#define ENGINE_SYMBOL InpReplayPeer
+#define ENGINE_DIGITS peerDigits
+#define REPLAY_PEER_ENGINE
+namespace ReplayPeer
+{
+int peerDigits;
+#include "ChartState_MT5.mqh"
+void DeleteList(string &items[]){ArrayFree(items);}
+void DrawBox(datetime tLeft,double top,double bot,color col,int transp,string txt,bool prov,bool faint)
+  {
+   string row=(string)(long)tLeft+"|"+DoubleToString(top,peerDigits)+"|"+DoubleToString(bot,peerDigits)+"|"+(string)(int)col+"|"+txt;
+   if(prov) Push(g_prov,row);
+   else {Push(g_all,row); if(ArraySize(g_all)>MAX_BOXES) ArrayRemove(g_all,0,1);}
+  }
+#include "ZoneEngine_MT5.mqh"
+#include "DayEngine_MT5.mqh"
+bool DayIsNas(){return g_isNas;}
+string cells[4];
+color backgrounds[4],inks[4];
+void DayCell(string nm,int x,int y,int w,string txt,color bg,color fg,string tip)
+  {
+   if(StringSubstr(nm,0,2)!="dv") return;
+   int i=(int)StringToInteger(StringSubstr(nm,2));
+   cells[i]=txt; backgrounds[i]=bg; inks[i]=fg;
+  }
+#include "DayRows_MT5.mqh"
+#include "obtr_local.mqh"
+void UpdateBars()
+  {
+#include "ChartBars_MT5.mqh"
+   if(InpDayShow){DayUpdate(); DayDraw();}
+  }
+void Init()
+  {
+   peerDigits=(int)SymbolInfoInteger(InpReplayPeer,SYMBOL_DIGITS);
+   string s=InpReplayPeer; StringToUpper(s);
+   g_isNas=StringFind(s,"NAS")>=0 || StringFind(s,"100")>=0 || StringFind(s,"USTEC")>=0 || StringFind(s,"NDX")>=0;
+   g_minPts=InpMinPts>0?InpMinPts:(g_isNas?4:6);
+   g_maxPts=InpMaxPts>0?InpMaxPts:(g_isNas?12:14);
+   g_tfSec=PeriodSeconds();
+   g_nAbove=MathMax(0,MathMin(4,InpNAbove));
+   g_nBelow=MathMax(0,MathMin(4,InpNBelow));
+   DayLoadResearch(g_isNas);
+   LocalLoadResearch(g_isNas);
+  }
+}
+#undef REPLAY_PEER_ENGINE
+#undef ENGINE_SYMBOL
+#undef ENGINE_DIGITS
