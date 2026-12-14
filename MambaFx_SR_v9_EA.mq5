@@ -2147,6 +2147,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &
 
 void OnTimer()
   {
+   if(tvLive) TVTick();
    ManualSendPoll();
    DailyLockTick();
    TapeTick();
