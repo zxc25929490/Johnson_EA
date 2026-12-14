@@ -361,6 +361,21 @@ void TJ_ReadDeal(ulong ticket)
    d.lots=HistoryDealGetDouble(ticket,DEAL_VOLUME);
    d.sl=HistoryDealGetDouble(ticket,DEAL_SL);
    d.tp=HistoryDealGetDouble(ticket,DEAL_TP);
+   // DEAL_TP records the request before simulated latency. Accept a fill-based
+   // target only when this specific Replay P position actually carries it.
+   if(replayActive && d.kind==DEAL_ENTRY_IN && d.sl>0 &&
+      HistoryDealGetString(ticket,DEAL_COMMENT)=="Replay P")
+     {
+      int pane=d.symbol==_Symbol?0:1;
+      double adjusted=planners[pane].Target(d.side>0?0:1,d.price,d.sl);
+      for(int j=PositionsTotal()-1;j>=0;j--)
+        {
+         if(PositionGetSymbol(j)!=d.symbol || (ulong)PositionGetInteger(POSITION_IDENTIFIER)!=d.position) continue;
+         double actual=PositionGetDouble(POSITION_TP);
+         if(actual>0 && MathAbs(actual-adjusted)<planners[pane].tick/2) d.tp=actual;
+         break;
+        }
+     }
    d.profit=HistoryDealGetDouble(ticket,DEAL_PROFIT);
    d.commission=HistoryDealGetDouble(ticket,DEAL_COMMISSION);
    d.swap=HistoryDealGetDouble(ticket,DEAL_SWAP);

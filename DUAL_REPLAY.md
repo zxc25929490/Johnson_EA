@@ -16,6 +16,13 @@
 - 自訂或匯入的 TP 保持固定，預設 TP 會隨進場與 SL 依風報比重算。拖過對向價位的無效調整不會套用。左下角顯示停損距離與風險預估手數。編輯只影響回測預覽，不會下單、改倉或回寫 TradingView。
 - P 與 TradingNote 矩形重疊時優先拖 P。按住 Shift 再拖可改動下層的矩形。
 
+## 雙圖 B / S 市價單
+
+- 更新後重新啟動視覺化回測與 DualDNA.cmd，傳送台只開一份。開啟 InpKeys、InpBacktestMode 和 InpTVDrawings。讓測試器在前景播放，滑鼠移到該商品的 K 棒區，按 B 買或 S 賣。放開按鍵後才能下下一單。暫停時請勿按鍵。
+- 必須展開對應商品和方向的 P。進場採當前市價，SL 採 P 的橘線。1R 是成交價與原始 SL 的距離。P 畫面上的自訂 TP 僅供預覽，實際 TP 使用 InpPTP 開啟時的 InpTP3_R 或關閉時的 InpManRR。
+- 左圖使用 InpBacktestLots，右圖使用 InpPeerLots。保本依 InpBE、InpBE_R、InpBE_Off，分批依 InpTP1_R、InpTP1_Frac、InpTP2_R、InpTP2_Frac 及最終 TP。手數依各商品間距向下取整，已進場的單不會隨後續 P 拖曳而改變。
+- 缺少對應 P、SL 不合法、過期指令或淨額帳戶已有同商品持倉時不加單。右圖管理隨主圖收到行情時執行。
+
 ## 同步與縮放
 
 每個商品只保留 TV、−、＋ 三顆按鈕。任一圖的 − / ＋ 都會同步縮放兩圖的 K 棒。雙擊 Zoom 文字可單獨切換該圖的價格範圍，在只顯示 K 棒範圍和完整納入 P 之間切換。P 在視窗外時可用此方式找回。

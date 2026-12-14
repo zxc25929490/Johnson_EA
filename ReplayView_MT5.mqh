@@ -1,5 +1,75 @@
 ﻿#include "ReplayFeed_MT5.mqh"
 #include "ReplayPlan_MT5.mqh"
+// Dual visual tester only. Each command is bound to the visible plan and expires.
+string ReplaySubmit(int side,int d,double expectedSL)
+  {
+   if(!replayActive || !InpKeys || !InpBacktestMode || !MQLInfoInteger(MQL_TESTER) ||
+      !MQLInfoInteger(MQL_VISUAL_MODE) || side<0 || side>1 || d<0 || d>1) return "Disabled";
+   string s=side==0?_Symbol:InpReplayPeer;
+   ReplayLevels p=planners[side].levels[d];
+   if(!planners[side].shown || planners[side].symbol!=s || p.entry<=0 || p.sl<=0 ||
+      MathAbs(expectedSL-p.sl)>planners[side].tick/2) return "Check P / SL";
+   MqlTick q;
+   if(!SymbolInfoTick(s,q) || q.bid<=0 || q.ask<q.bid || q.time>TimeCurrent() ||
+      TimeCurrent()-q.time>=PeriodSeconds()) return "No current quote";
+   bool buy=d==0;
+   double px=buy?q.ask:q.bid, sl=p.sl, tp=planners[side].Target(d,px,sl);
+   double gap=SymbolInfoInteger(s,SYMBOL_TRADE_STOPS_LEVEL)*SymbolInfoDouble(s,SYMBOL_POINT);
+   if(tp<=0 || (buy ? sl>=q.bid || q.bid-sl<gap || tp<=px || tp-q.bid<gap :
+                      sl<=q.ask || sl-q.ask<gap || tp>=px || q.ask-tp<gap)) return "Invalid SL / TP";
+   double lots=side==0?InpBacktestLots:InpPeerLots;
+   double step=SymbolInfoDouble(s,SYMBOL_VOLUME_STEP);
+   if(step<=0 || lots<SymbolInfoDouble(s,SYMBOL_VOLUME_MIN) || lots>SymbolInfoDouble(s,SYMBOL_VOLUME_MAX) ||
+      MathAbs(lots/step-MathRound(lots/step))>1e-7) return "Invalid lots";
+   int count=0;
+   for(int i=PositionsTotal()-1;i>=0;i--) if(PositionGetSymbol(i)==s) count++;
+   if(count>0 && (AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING ||
+      (InpManMaxPos>0 && count>=InpManMaxPos))) return "Position limit";
+   if(!DailyLockAllow(buy) || !GuardAllow(buy,side==1)) return "Order blocked";
+   CTrade order;
+   order.SetExpertMagicNumber(InpMagic+1+side);
+   order.SetTypeFillingBySymbol(s);
+   if(!order.PositionOpen(s,buy?ORDER_TYPE_BUY:ORDER_TYPE_SELL,lots,px,sl,tp,"Replay P") ||
+      (order.ResultRetcode()!=TRADE_RETCODE_DONE && order.ResultRetcode()!=TRADE_RETCODE_DONE_PARTIAL))
+      return order.ResultRetcodeDescription();
+   ulong deal=order.ResultDeal();
+   if(deal && HistoryDealSelect(deal))
+     {
+      long id=HistoryDealGetInteger(deal,DEAL_POSITION_ID);
+      for(int i=PositionsTotal()-1;i>=0;i--)
+        {
+         ulong ticket=PositionGetTicket(i);
+         if(!ticket || PositionGetInteger(POSITION_IDENTIFIER)!=id || PositionGetString(POSITION_SYMBOL)!=s) continue;
+         double filled=PositionGetDouble(POSITION_PRICE_OPEN);
+         double exact=planners[side].Target(d,filled,sl);
+         if(MathAbs(tp-exact)>planners[side].tick/2 &&
+            (!order.PositionModify(ticket,sl,exact) || order.ResultRetcode()!=TRADE_RETCODE_DONE))
+            return "Filled - check TP";
+         return StringFormat("%s 1R %.2f TP %.2f",buy?"B":"S",MathAbs(filled-sl),exact);
+        }
+     }
+   return "Filled - check position";
+  }
+
+void ReplayReadOrder(int side)
+  {
+   string path="TN-replay-"+feeds[side].symbol+".key";
+   if(!FileIsExist(path,FILE_COMMON)) return;
+   int f=FileOpen(path,FILE_READ|FILE_COMMON|FILE_ANSI|FILE_TXT);
+   if(f==INVALID_HANDLE) return;
+   string line=FileReadString(f);
+   FileClose(f);
+   if(!FileDelete(path,FILE_COMMON)) return;
+   string v[];
+   if(StringSplit(line,'|',v)!=7 || v[0]!="K1" || v[1]!=feeds[side].session ||
+      v[2]!=feeds[side].version || v[3]!=planners[side].epoch || (v[4]!="B" && v[4]!="S")) return;
+   replayFocus=side;
+   ulong at=(ulong)StringToInteger(v[6]),now=GetTickCount64();
+   replayMsg=now<at || now-at>1500 ? "Expired - press again" :
+             ReplaySubmit(side,v[4]=="B"?0:1,StringToDouble(v[5]));
+   Print("Replay ",feeds[side].symbol," ",replayMsg);
+  }
+
 bool replayWasVisible,replayTimeAxis,replayPriceAxis;
 void ReplayRestore()
   {
@@ -189,7 +259,7 @@ void ReplayPane(int side,int width,datetime end)
    ReplayPaintPlan(ax,side,left,width);
    string status=StringFormat("%d open   %+.2f",count,profit);
    if(rates[n-1].time!=end) status="No current bar";
-   if(peer && width>550) status+="   "+replayMsg;
+   if(side==replayFocus) status+="   "+replayMsg;
    if(tvEnabled && ArraySize(feeds[side].rows)>0) status+="   TV "+(string)ArraySize(feeds[side].rows);
    if(width>385) replayView.TextOut(left+10,replayH-25,status,0xFFDFE9F3);
   }
@@ -237,6 +307,7 @@ void ReplayTick()
    ReplayControls();
    replayView.Erase(0xFF000000);
    ReplayPane(0,w/2,bar); ReplayPane(1,w/2,bar);
+   ReplayReadOrder(0); ReplayReadOrder(1);
    replayView.LineVertical(w/2-1,0,h-1,0xFFBBBBBB);
    replayView.Update();
   }

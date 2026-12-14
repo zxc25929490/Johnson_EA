@@ -232,6 +232,7 @@ void ReplayZoom(int move)
   }
 bool ReplayKey(int key,bool repeat)
   {
+   if(replayActive && (key=='B' || key=='S')) return true; // DualDNA owns B/S, never fall through to the main chart.
    if(!replayActive || replayW<=0) return false;
    if(key=='P')
      {

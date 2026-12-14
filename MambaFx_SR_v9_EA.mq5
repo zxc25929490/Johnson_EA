@@ -949,26 +949,36 @@ bool   g_beInit = false;
 
 void AutoBreakeven()
   {
+   AutoBreakevenFor(_Symbol,false);
+   if(replayActive) AutoBreakevenFor(InpReplayPeer,true);
+  }
+void PartialTakeProfit()
+  {
+   PartialTakeProfitFor(_Symbol,false);
+   if(replayActive) PartialTakeProfitFor(InpReplayPeer,true);
+  }
+void AutoBreakevenFor(string instrument,bool peer)
+  {
    if(!InpBE)
       return;
-   if(!g_beInit)
+   if(!g_beInit || replayActive)
      {
-      g_beTrade.SetAsyncMode(true);
-      g_beTrade.SetTypeFillingBySymbol(_Symbol);
+      g_beTrade.SetAsyncMode(!replayActive);
+      g_beTrade.SetTypeFillingBySymbol(instrument);
       g_beInit = true;
      }
-   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tick = SymbolInfoDouble(instrument, SYMBOL_TRADE_TICK_SIZE);
    if(tick <= 0)
       tick = _Point;
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double lvl = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+   double bid = SymbolInfoDouble(instrument, SYMBOL_BID), ask = SymbolInfoDouble(instrument, SYMBOL_ASK);
+   double lvl = (double)SymbolInfoInteger(instrument, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
    for(int k = PositionsTotal() - 1; k >= 0; k--)
      {
       ulong ticket = PositionGetTicket(k);
-      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol)
+      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != instrument)
          continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpBE_All && mg != InpMagic && mg != InpMagic + 1)
+      if(peer ? mg!=InpMagic+2 : (!InpBE_All && mg != InpMagic && mg != InpMagic + 1))
          continue;
       bool isBuy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
       double entry = PositionGetDouble(POSITION_PRICE_OPEN);
@@ -996,7 +1006,7 @@ void AutoBreakeven()
       if(risk <= 0)
          continue;
       double target = isBuy ? entry + InpBE_Off : entry - InpBE_Off;
-      target = NormalizeDouble(MathRound(target / tick) * tick, _Digits);
+      target = NormalizeDouble(MathRound(target / tick) * tick, (int)SymbolInfoInteger(instrument,SYMBOL_DIGITS));
       if(sl > 0 && (isBuy ? sl >= target - tick / 2 : sl <= target + tick / 2))
          continue;                                      // already at (or past) breakeven
       double gain = isBuy ? bid - entry : entry - ask;
@@ -1004,11 +1014,11 @@ void AutoBreakeven()
          continue;
       if(isBuy ? bid - target <= lvl : target - ask <= lvl)
          continue;                                      // too close to price for the broker's stop level
-      if(GetTickCount64() < g_beRetry[idx])
+      if(!replayActive && GetTickCount64() < g_beRetry[idx])
          continue;                                      // request already sent, give it time
       g_beRetry[idx] = GetTickCount64() + 3000;
       if(g_beTrade.PositionModify(ticket, target, tp))
-         PrintFormat("[Mamba] auto breakeven #%I64u: +%.2fR reached, SL -> %s", ticket, gain / risk, DoubleToString(target, _Digits));
+         PrintFormat("[Mamba] auto breakeven #%I64u: +%.2fR reached, SL -> %s", ticket, gain / risk, DoubleToString(target, (int)SymbolInfoInteger(instrument,SYMBOL_DIGITS)));
      }
   }
 
@@ -1023,36 +1033,36 @@ ulong  g_ptRetry[];
 CTrade g_ptTrade;
 bool   g_ptInit = false;
 
-double VolFloor(double v)
+double VolFloor(string instrument,double v)
   {
-   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double step = SymbolInfoDouble(instrument, SYMBOL_VOLUME_STEP);
    if(step <= 0)
       step = 0.01;
    return NormalizeDouble(MathFloor(v / step + 1e-9) * step, 8);
   }
 
-void PartialTakeProfit()
+void PartialTakeProfitFor(string instrument,bool peer)
   {
    if(!InpPTP)
       return;
-   if(!g_ptInit)
+   if(!g_ptInit || replayActive)
      {
-      g_ptTrade.SetAsyncMode(true);
-      g_ptTrade.SetTypeFillingBySymbol(_Symbol);
+      g_ptTrade.SetAsyncMode(!replayActive);
+      g_ptTrade.SetTypeFillingBySymbol(instrument);
       g_ptInit = true;
      }
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double bid = SymbolInfoDouble(instrument, SYMBOL_BID), ask = SymbolInfoDouble(instrument, SYMBOL_ASK);
+   double vmin = SymbolInfoDouble(instrument, SYMBOL_VOLUME_MIN);
+   double step = SymbolInfoDouble(instrument, SYMBOL_VOLUME_STEP);
    if(step <= 0)
       step = 0.01;
    for(int k = PositionsTotal() - 1; k >= 0; k--)
      {
       ulong ticket = PositionGetTicket(k);
-      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol)
+      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != instrument)
          continue;
       long mg = PositionGetInteger(POSITION_MAGIC);
-      if(!InpBE_All && mg != InpMagic && mg != InpMagic + 1)
+      if(peer ? mg!=InpMagic+2 : (!InpBE_All && mg != InpMagic && mg != InpMagic + 1))
          continue;
       bool isBuy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
       double entry = PositionGetDouble(POSITION_PRICE_OPEN);
@@ -1104,7 +1114,7 @@ void PartialTakeProfit()
       if(stage == 0)
          continue;
       double v0 = g_ptVol0[idx];
-      double c1 = VolFloor(v0 * InpTP1_Frac), c2 = VolFloor(v0 * InpTP2_Frac);
+      double c1 = VolFloor(instrument,v0 * InpTP1_Frac), c2 = VolFloor(instrument,v0 * InpTP2_Frac);
       double keep = v0;
       if(stage >= 1)
          keep -= c1;
@@ -1112,13 +1122,20 @@ void PartialTakeProfit()
          keep -= c2;
       if(stage >= 3 || keep < vmin - step / 2)
          keep = 0;                                      // TP3, or what would be left is below the minimum lot
-      double toClose = VolFloor(vol - keep);
+      double toClose = VolFloor(instrument,vol - keep);
       if(toClose < vmin - step / 2)
          continue;                                      // nothing (closable) to do at this stage
-      if(GetTickCount64() < g_ptRetry[idx])
+      if(!replayActive && GetTickCount64() < g_ptRetry[idx])
          continue;                                      // request already sent, give it time
       g_ptRetry[idx] = GetTickCount64() + 3000;
-      bool ok = keep <= 0 ? g_ptTrade.PositionClose(ticket) : g_ptTrade.PositionClosePartial(ticket, toClose);
+      bool ok=false;
+      if(replayActive) g_ptTrade.SetExpertMagicNumber(mg);
+      if(keep<=0) ok=g_ptTrade.PositionClose(ticket);
+      else if(replayActive && AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+         ok=g_ptTrade.PositionOpen(instrument,isBuy?ORDER_TYPE_SELL:ORDER_TYPE_BUY,toClose,isBuy?bid:ask,0,0,"Replay partial");
+      else ok=g_ptTrade.PositionClosePartial(ticket,toClose);
+      if(replayActive && g_ptTrade.ResultRetcode()!=TRADE_RETCODE_DONE && g_ptTrade.ResultRetcode()!=TRADE_RETCODE_DONE_PARTIAL)
+         ok=false;
       if(ok)
          PrintFormat("[Mamba] partial TP%d #%I64u: closing %s lots, keeping %s", stage, ticket,
                      DoubleToString(keep <= 0 ? vol : toClose, 2), DoubleToString(keep, 2));
@@ -1227,7 +1244,7 @@ int ManualOpenCount()
   }
 
 // true = the order may be sent
-bool GuardAllow(bool buy)
+bool GuardAllow(bool buy,bool peer=false)
   {
    ulong now = GetTickCount64();
    int keep = 0;
@@ -1244,7 +1261,7 @@ bool GuardAllow(bool buy)
          Alert("MambaFx: " + msg);
       return false;
      }
-   if(InpManMaxPos > 0 && ManualOpenCount() >= InpManMaxPos)
+   if(!peer && InpManMaxPos > 0 && ManualOpenCount() >= InpManMaxPos)
      {
       string msg = StringFormat("已擋下 %s：手動持倉已達上限 %d 張", buy ? "買單" : "賣單", InpManMaxPos);
       GuardMessage("⛔ " + msg, C'255,90,90');

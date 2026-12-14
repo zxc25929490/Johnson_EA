@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -120,11 +120,53 @@ public sealed partial class ZoneHandles : Form {
         WritePlan(caption.Contains(e.Location)?"toggle":"fit",0,true);
     }
 
-    readonly bool peer; public ZoneHandles(string directory, bool second) { peer=second;
+    // Only inspect B/S while the local visual tester is in the foreground.
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+    static ZoneHandles rightPane;
+    ulong lastSample;
+    bool armed;
+    void ReplayKeys() {
+        if(peer)return;
+        if(!Visible || tester==IntPtr.Zero || GetForegroundWindow()!=tester || moving!=null || held!=null){
+            armed=false;return;
+        }
+        // Very short taps can start and end between two form timer ticks.
+        // Discard any edges accumulated while the tester was not in focus.
+        ulong now=GetTickCount64();
+        short b=GetAsyncKeyState(66),s=GetAsyncKeyState(83);
+        bool buy=(b & 0x8001)!=0,sell=(s & 0x8001)!=0;
+        bool fire=armed && now-lastSample<=150 && buy!=sell;
+        armed=b>=0 && s>=0;
+        lastSample=now;
+        if(!fire || ModifierKeys!=Keys.None || MouseButtons!=MouseButtons.None)return;
+        Point pos=Cursor.Position;
+        ZoneHandles pane=plot.Contains(PointToClient(pos))?this:rightPane;
+        if(pane==null || !pane.Visible || pane.tester!=tester || pane.held!=null || pane.moving!=null ||
+           pane.epoch==null || pane.lastLayout==null || !pane.InPlot(pos))return;
+        pane.SendReplayKey(buy);
+    }
+    bool InPlot(Point pos){return plot.Contains(PointToClient(pos));}
+    void SendReplayKey(bool buy) {
+        string stop="0";
+        foreach(string row in lastLayout.Split('\n')){
+            string[] cols=row.Split('|');
+            if(cols.Length==12 && cols[0]=="P1" && cols[1]==(buy?"0":"1"))stop=cols[10];
+        }
+        string line=String.Join("|","K1",session,version,epoch,buy?"B":"S",stop,GetTickCount64().ToString(inv));
+        string dest=Path.Combine(dir,"TN-replay-"+symbol+".key");
+        string tmp=dest+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try {
+            File.WriteAllText(tmp,line,Encoding.ASCII);
+            if(File.Exists(dest))File.Replace(tmp,dest,null);else File.Move(tmp,dest);
+        }finally{if(File.Exists(tmp))File.Delete(tmp);}
+    }
+
+    readonly bool peer; public ZoneHandles(string directory, bool second) { peer=second; if(peer)rightPane=this;
         dir=directory; FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;TopMost=true;
         StartPosition=FormStartPosition.Manual; AutoScaleMode=AutoScaleMode.None;
         BackColor=Color.Black;Opacity=0.008;DoubleBuffered=true;
-        timer.Interval=65;timer.Tick+=delegate{try{RefreshChart();}catch(IOException){}catch(UnauthorizedAccessException){Hide();}catch(ArgumentException){Hide();}catch(FormatException){Hide();}catch(OverflowException){Hide();}catch(InvalidOperationException){Hide();}};
+        timer.Interval=35;timer.Tick+=delegate{try{RefreshChart();ReplayKeys();}catch(IOException){}catch(UnauthorizedAccessException){Hide();}catch(ArgumentException){Hide();}catch(FormatException){Hide();}catch(OverflowException){Hide();}catch(InvalidOperationException){Hide();}};
         timer.Start();
     }
     protected override void Dispose(bool disposing){if(disposing)timer.Dispose();base.Dispose(disposing);}

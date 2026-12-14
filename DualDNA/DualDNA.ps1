@@ -63,6 +63,10 @@ if($TestReceiver){
     }
     return
 }
+# Only one set of tester key handlers should be attached to this desktop.
+$created=$false
+$listener=[Threading.Mutex]::new($true,'Local\JohnsonEA.DualDNA.ReplayKeys',[ref]$created)
+if(!$created){$listener.Dispose();return}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot 'TransferView.cs') -ReferencedAssemblies System.Windows.Forms,System.Drawing
@@ -110,7 +114,7 @@ $status.TextAlign='MiddleCenter'
 $status.BackColor=[Drawing.Color]::Transparent
 $status.ForeColor=[Drawing.Color]::White
 $status.Font=[RelayFonts]::Face(12,$true)
-$form.Text='TradingNote · DNA 傳送台  |  雙圖回測'
+$form.Text='TradingNote · DNA 傳送台  |  雙圖回測 B/S'
 $script:pending=@{}
 function Select-ReplayChart([string]$source){
     $script:selectedSource=$source
@@ -213,4 +217,4 @@ $zoneHandles=[ZoneHandles]::new($common,$false)
 $peerHandles=[ZoneHandles]::new($common,$true)
 try {
     [void]$form.ShowDialog()
-} finally { $zoneHandles.Dispose(); $peerHandles.Dispose() }
+} finally { $zoneHandles.Dispose(); $peerHandles.Dispose(); $listener.ReleaseMutex(); $listener.Dispose() }
