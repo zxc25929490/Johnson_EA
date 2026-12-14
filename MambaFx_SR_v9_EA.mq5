@@ -427,11 +427,13 @@ int OnInit()
    ShowRR();
    ManualSendStatus();
    DailyLockRefresh();
+   if(MQLInfoInteger(MQL_TESTER)) TJ_Init();
    return INIT_SUCCEEDED;
   }
 
 void OnDeinit(const int reason)
   {
+   if(tjEnabled) TJ_Deinit();
    ReplayRestore();
    ReplayClear();
    LocalDeinit();
@@ -769,7 +771,7 @@ bool DayIsNas()
 
 void OnTick()
   {
-
+   if(tjEnabled) TJ_Tick();
    if(!replayActive) TVTick();
    ManualSendPoll();
    if(InpSpeedShow || (!MQLInfoInteger(MQL_TESTER) && (InpSpeedCalibration || (TN_Enable && !InpBacktestMode))))
@@ -1408,6 +1410,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &request,const MqlTradeResult &result)
   {
    ManualSendTransaction(trans,request,result);
+   // Observe both symbols before the primary-chart filter below.
+   if(tjEnabled && trans.type==TRADE_TRANSACTION_DEAL_ADD) TJ_Deal(trans.deal);
    if(trans.type==TRADE_TRANSACTION_DEAL_ADD) DailyLockRefresh(); // any symbol, any magic
    if(trans.type!=TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(trans.deal)) return;
    if(HistoryDealGetString(trans.deal,DEAL_SYMBOL)!=_Symbol) return;
@@ -1462,3 +1466,4 @@ void ResetLateState()
 #include "obtr_local.mqh"
 #include "ReplayPeer_MT5.mqh"
 #include "ReplayView_MT5.mqh"
+#include "TradeJournal_MT5.mqh"
