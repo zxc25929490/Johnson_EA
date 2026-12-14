@@ -3,8 +3,9 @@
 1. 在 MT5 策略測試器選 Johnson_EA 內的 MambaFx_SR_v9_EA、US30.cash、M5、真實 Tick，勾選視覺化。
 2. 啟用 InpBacktestMode、InpTVDrawings。InpReplayPeer 填 US100.cash。留空 InpReplayPeer 可回復單圖。
 3. 按開始。圖表可用區域至少要有 800 × 270 像素。左右標題是各自的商品及共用 K 棒時間，無行情時保留空格。
-4. 開啟 Johnson_EA 內的 DualDNA.cmd，選 TradingView 圖表，確認目的商品和「接收端 · 回測圖表」再傳送。傳送時保持播放，暫停後測試器不處理檔案。重啟後可用 TV 讀取該商品上次傳送的檔案。只有本機測試器可用。
-5. 每次傳送取代該商品先前匯入的整批圖形。TV 後的數字是收到的圖形數。單獨傳送矩形時不會強制改變縱軸。時間偏移請按回測日期設定 InpTVUtcOffsetMinutes。
+4. 開啟 Johnson_EA 內的 DualDNA.cmd，確認標題有「雙圖回測」。選擇 TradingView 圖表，確認 NAS100 對應 US100.cash、US30 對應 US30.cash。兩張圖必須屬於同一次視覺化回測。此傳送台只寫入本機測試器，不會切換到一般圖表。
+5. 開始播放讓兩張圖完成初始化。暫停時可按「暫存至回測」，恢復同一場回測後 EA 才會讀取。兩邊可分開傳送，請確認各商品出現「回測 EA 已收到」。若重新開始另一場測試，請重新傳送，或按該商品的 TV 讀取上次存檔。
+6. 每次傳送取代該商品先前匯入的整批圖形。TV 後的數字是收到的圖形數。單獨傳送矩形時不會強制改變縱軸。時間偏移請按回測日期設定 InpTVUtcOffsetMinutes。
 
 ## 雙圖 P 拖曳
 

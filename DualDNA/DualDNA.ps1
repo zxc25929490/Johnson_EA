@@ -35,23 +35,6 @@ function Read-Chart($tab) {
         return $result
     } finally { $socket.Dispose(); $timeout.Dispose() }
 }
-function Write-Snapshot($dir,$name,$rows) {
-    [IO.Directory]::CreateDirectory($dir) | Out-Null
-    $id=[guid]::NewGuid().ToString()
-    $tmp=Join-Path $dir "$id.tmp"
-    $dest=Join-Path $dir "TN-$name.txt"
-    try {
-        $lines=@('TN1',$name,$id,[string]$rows.Count)+$rows+@('END')
-        [IO.File]::WriteAllLines($tmp,[string[]]$lines,$utf8)
-        if ([IO.File]::Exists($dest)) { [IO.File]::Replace($tmp,$dest,"$tmp.bak") }
-        else { [IO.File]::Move($tmp,$dest) }
-        return $id
-    } finally { foreach ($path in $tmp,"$tmp.bak") { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) } } }
-}
-function Test-Receipt($batch) {
-    try { return [IO.File]::ReadAllText($batch.path) -ceq ("TN-ACK1|"+$batch.symbol+"|"+$batch.id) }
-    catch [IO.IOException] { return $false }
-}
 if ($MonitorParent) {
     while(Get-Process -Id $MonitorParent -ErrorAction SilentlyContinue){
         try{
@@ -69,6 +52,15 @@ if ($MonitorParent) {
 }
 if ($Check) {
     foreach ($tab in Get-Charts) { Read-Chart $tab }
+    return
+}
+. (Join-Path $PSScriptRoot 'ReplayRouting.ps1')
+$common=Join-Path $env:APPDATA 'MetaQuotes\Terminal\Common\Files'
+if($TestReceiver){
+    foreach($s in 'US30.cash','NAS100','US100.cash','XAUUSD'){
+        $target=Get-ReplayTarget $common $s
+        Write-Output "$s -> $($target.Name) $($target.Mode)"
+    }
     return
 }
 Add-Type -AssemblyName System.Windows.Forms
@@ -119,16 +111,17 @@ $status.BackColor=[Drawing.Color]::Transparent
 $status.ForeColor=[Drawing.Color]::White
 $status.Font=[RelayFonts]::Face(12,$true)
 $form.Text='TradingNote · DNA 傳送台  |  雙圖回測'
-$script:lastMode='tester'
-$script:pending=$null
-function Get-TestSymbol {
-    $names=@(Get-Process metatester64 -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($_.MainWindowTitle -match '(?:TradingNoteDrawings|MambaFx_SR_v9_EA) on ([^,]+),') { $matches[1] }
-    } | Sort-Object -Unique)
-    if ($names.Count -eq 1) { return $names[0] }
+$script:pending=@{}
+function Select-ReplayChart([string]$source){
+    $script:selectedSource=$source
+    $baseSymbol=($source -split ':')[-1]
+    $target=Get-ReplayTarget $common $baseSymbol
+    $symbol.Text=if($target){$target.Name}else{$baseSymbol}
+    $status.Text="請確認 $source → $($symbol.Text) 再傳送。"
 }
 function Refresh-Tabs {
     $tabs.Items.Clear()
+    $symbol.Clear(); $view.TvOnline=$false
     try { $list = @(Get-Charts) } catch {
         if (Get-Process TradingView -ErrorAction SilentlyContinue) {
             throw '請儲存圖表並完整結束 TradingView，再按「連線 / 重新整理」由小工具開啟。'
@@ -145,93 +138,70 @@ function Refresh-Tabs {
 $tabs.DisplayMember='title'
 $tabs.Add_SelectedIndexChanged({
     $symbol.Clear()
+    $view.TvOnline=$false
+    $script:selectedSource=$null
+    if(!$tabs.SelectedItem){return}
     [IO.File]::WriteAllText("$env:TEMP\tn-chart-$PID.id",[string]$tabs.SelectedItem.id)
-    try {
-        $script:selectedSource=(Read-Chart $tabs.SelectedItem).symbol
-                $baseSymbol=($script:selectedSource -split ':')[-1]
-        $tested=Get-TestSymbol
-        $symbol.Text=$baseSymbol
-        # Use the exact FTMO instrument only when its local EA journal confirms that mapping.
-        if($script:selectedSource -in 'CAPITALCOM:NAS100','CAPITALCOM:US30'){
-            $terminal=Get-Process terminal64 -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'FTMO' -and $_.Path -eq "$env:ProgramFiles\MetaTrader 5\terminal64.exe" }
-            if($terminal){
-                $symbol.Text=if($baseSymbol -eq 'NAS100'){'US100.cash'}else{'US30.cash'}
-            }
-        }
-        if ($tested -and $tested.StartsWith($baseSymbol,[StringComparison]::OrdinalIgnoreCase)) { $symbol.Text=$tested }
-    }
+    try { Select-ReplayChart (Read-Chart $tabs.SelectedItem).symbol }
     catch { $status.Text=$_.Exception.Message }
 })
 $refresh.Add_Click({try { Refresh-Tabs } catch { $status.Text=$_.Exception.Message }})
-function Send-Drawings {
+$send.Add_Click({
     try {
-        if (!$tabs.SelectedItem) { throw '請先選擇商品圖表。' }
-        $name=$symbol.Text.Trim()
-        if ($name -notmatch '^[a-zA-Z0-9_.#-]+$') { throw '請填入 MT5 商品名稱。' }
+        if(!$tabs.SelectedItem -or !$view.TvOnline){throw '請先選擇商品圖表。'}
+        $target=Get-ReplayTarget $common $symbol.Text.Trim()
+        if(!$target){throw '找不到同一場雙圖回測，請確認已開始播放。'}
+        $name=$target.Name
+        if($script:pending.ContainsKey($name)){throw "$name 正在等待 EA 回條。"}
         $chart=Read-Chart $tabs.SelectedItem
-        $base=($chart.symbol -split ':')[-1]
-        if(($base -in 'US100','NAS100' -and $name -match '^US30') -or ($base -eq 'US30' -and $name -match '^(US100|NAS100)')){throw '來源和目的商品不符，請重新選擇圖表。'}
-        if ($script:selectedSource -ne $chart.symbol) {
-            if ([Windows.Forms.MessageBox]::Show("確認將 $($chart.symbol) 送到 $name？",'商品對應','YesNo') -ne 'Yes') { return }
+        if($script:selectedSource -ne $chart.symbol){
+            Select-ReplayChart $chart.symbol
+            throw 'TradingView 商品已切換，請確認新商品後再傳送。'
         }
         $rows=@($chart.rows)
-        if (!$rows.Count -and [Windows.Forms.MessageBox]::Show('圖表沒有區域或部位，清除先前匯入的圖形？','空白圖表','YesNo') -ne 'Yes') { return }
-        $dir=Join-Path $env:APPDATA 'MetaQuotes\Terminal\Common\Files'
-        if ((Receiver $name) -ne 'tester'){throw '回測已暫停或離線'}
-        $batchId=Write-Snapshot $dir $name $rows
-        $script:lastMode='tester'
-        $script:pending=@{path=(Join-Path $dir "TN-$name.txt.ack");symbol=$name;id=$batchId;start=[datetime]::UtcNow;mode=$script:lastMode}
-        $send.Enabled=$refresh.Enabled=$tabs.Enabled=$symbol.Enabled=$false
+        if(!$rows.Count -and [Windows.Forms.MessageBox]::Show("圖表沒有區域或部位，清除 $name 先前匯入的圖形？",'空白圖表','YesNo') -ne 'Yes'){return}
+        $batch=Send-ReplaySnapshot $common $target $chart.symbol $rows
+        $script:pending[$name]=$batch
+        $symbol.Text=$name
+        $send.Enabled=$false
         $view.SendBatch()
-        $script:selectedSource=$chart.symbol
-        $destination="雙圖回測"
-        $status.Text="等待 EA 回條 · $destination · $name · $($rows.Count) 個圖形"
+        $status.Text=if($batch.mode -eq 'paused'){"$name 已暫存，恢復回測播放後等待 EA 回條。"}else{"等待回測 EA 回條 · $name · $($rows.Count) 個圖形"}
     } catch { $status.Text=$_.Exception.Message }
-}
-function Receiver($name){
-    if($name -notmatch '^[a-zA-Z0-9_.#-]+$'){return}
-    $root=Join-Path $env:APPDATA 'MetaQuotes\Terminal\Common\Files\TradingNoteStatus'
-    $primary=Get-TestSymbol
-    if(!$primary){return}
-    try{
-        $dir=Split-Path $root
-        $a=[IO.File]::ReadLines((Join-Path $dir "TN-zone-$primary.layout")) | Select-Object -First 1
-        $b=[IO.File]::ReadLines((Join-Path $dir "TN-zone-$name.layout")) | Select-Object -First 1
-        $key=($a -split '\|')[0]
-        if(!$key.EndsWith("-$primary")){return}
-        if(($b -split '\|')[0] -cne ($key.Substring(0,$key.Length-$primary.Length)+$name)){return}
-        $f=Get-Item -LiteralPath (Join-Path $root "tester-$name.pulse") -ErrorAction Stop
-        if(([datetime]::UtcNow-$f.LastWriteTimeUtc).TotalSeconds -lt 8){return 'tester'}
-        return 'paused'
-    }catch{return}
-}
-$send.Add_Click({
-    $mode=Receiver $symbol.Text.Trim()
-    if($view.TvOnline -and $mode -eq 'tester'){Send-Drawings}
-    else{$status.Text='尚未偵測到這個商品的 EA，請確認圖表與商品名稱。'}
 })
 $poll=New-Object Windows.Forms.Timer
 $poll.Interval=350
 $poll.Add_Tick({
     try{
         $probe=[IO.File]::ReadAllText("$env:TEMP\tn-probe-$PID.json")|ConvertFrom-Json
-        $view.TvOnline=($null -ne $tabs.SelectedItem -and $probe.tab -eq $tabs.SelectedItem.id -and $probe.symbol -eq $script:selectedSource -and !!$probe.symbol -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()-$probe.time) -lt 12000)
+        $view.TvOnline=($null -ne $tabs.SelectedItem -and $probe.tab -eq $tabs.SelectedItem.id -and !!$probe.symbol -and ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()-$probe.time) -lt 12000)
+        if($view.TvOnline -and $probe.symbol -ne $script:selectedSource){Select-ReplayChart $probe.symbol}
     }catch{$view.TvOnline=$false}
-    $name=$symbol.Text.Trim()
-    $mode=Receiver $name
-    $view.EaOnline=$mode -eq 'tester'
-    $route.Text=switch([string]$mode){'tester'{'接收端 · 回測圖表'} 'paused'{'回測圖表 · 等待心跳'}  default{'等待 MT5 接收端'}}
-    $b=$script:pending
-    if(!$b){$send.Enabled=$view.TvOnline -and $view.EaOnline;return}
-    if(Test-Receipt $b){
-        $status.Text="✓ EA 已收到 · $($b.symbol)"
-        $view.Confirm()
-        $script:pending=$null
-    }elseif(([datetime]::UtcNow-$b.start).TotalSeconds -ge 15){
-        $status.Text="尚未收到回條 · $($b.symbol)（仍在等待，可重新送出）"
-    }else{return}
-    $refresh.Enabled=$tabs.Enabled=$symbol.Enabled=$true
-    $send.Enabled=$view.TvOnline -and $view.EaOnline
+    $target=Get-ReplayTarget $common $symbol.Text.Trim()
+    if($target -and !$symbol.Focused -and $symbol.Text -cne $target.Name){$symbol.Text=$target.Name}
+    $view.EaOnline=$target.Mode -eq 'tester'
+    $route.Text=switch([string]$target.Mode){'tester'{'接收端 · 回測圖表'} 'paused'{'回測暫停 · 可暫存'} default{'等待雙圖回測'}}
+    foreach($name in @($script:pending.Keys)){
+        $batch=$script:pending[$name]
+        if(Test-Receipt $batch){
+            $status.Text="✓ 回測 EA 已收到 · $name"
+            $view.Confirm()
+            $script:pending.Remove($name)
+            continue
+        }
+        $current=Get-ReplayTarget $common $name
+        if($current -and $current.Session -cne $batch.session){
+            $status.Text="回測已切換，$name 未確認收到，請重新傳送。"
+            $script:pending.Remove($name)
+        }elseif($current.Mode -eq 'paused'){
+            $batch.start=[datetime]::UtcNow
+        }elseif(([datetime]::UtcNow-$batch.start).TotalSeconds -ge 15){
+            $status.Text="尚未收到回測 EA 回條 · $name，請確認播放後重送。"
+            $script:pending.Remove($name)
+        }
+    }
+    $waiting=$target -and $script:pending.ContainsKey($target.Name)
+    $send.Enabled=$view.TvOnline -and $target -and !$waiting
+    $send.Text=if($waiting){'等待 EA 回條'}elseif($target.Mode -eq 'paused'){'暫存至回測'}else{'傳送'}
 })
 $poll.Start()
 $form.Add_Shown({
@@ -239,13 +209,8 @@ $form.Add_Shown({
     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList ('-NoProfile -WindowStyle Hidden -File "'+$PSCommandPath+'" -MonitorParent '+$PID)
     try { Refresh-Tabs } catch { $status.Text=$_.Exception.Message }})
 Add-Type -Path (Join-Path $PSScriptRoot 'ZoneHandles.cs') -ReferencedAssemblies System.Windows.Forms,System.Drawing
-$common=Join-Path $env:APPDATA 'MetaQuotes\Terminal\Common\Files'
 $zoneHandles=[ZoneHandles]::new($common,$false)
 $peerHandles=[ZoneHandles]::new($common,$true)
 try {
-    if($TestReceiver){
-        foreach($s in 'US30.cash','US100.cash','XAUUSD'){Write-Output "$s $(Receiver $s)"}
-        return
-    }
     [void]$form.ShowDialog()
 } finally { $zoneHandles.Dispose(); $peerHandles.Dispose() }
