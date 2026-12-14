@@ -639,9 +639,10 @@ void TN_SyncExecution(ulong ticket,ManualExecution &e)
    if(e.context!="") tnTrackers[i].v6Context=e.context;
    tnTrackers[i].v6Execution=TN_ExecutionV6(e);
    // Treat the initial reanchor as part of entry, not as a later trader SL edit.
-   if(e.follow && (e.status=="reanchored_to_fill" || e.status=="distance_already_set") && tnTrackers[i].stopChangeCount==0)
+   if((e.follow || e.targetRR>0) && (e.status=="reanchored_to_fill" || e.status=="distance_already_set") && tnTrackers[i].stopChangeCount==0)
      {
       tnTrackers[i].openPrice=e.fillPrice;
+      if(e.targetRR>0) tnTrackers[i].takeProfit=e.expectedTP;
       tnTrackers[i].lots=PositionGetDouble(POSITION_VOLUME);
       tnTrackers[i].initialStop=e.finalSL; tnTrackers[i].lastStop=e.finalSL;
       tnTrackers[i].initialRiskPrice=MathAbs(e.fillPrice-e.finalSL);

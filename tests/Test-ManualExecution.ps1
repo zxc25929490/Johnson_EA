@@ -30,6 +30,7 @@ public static class FillProbe {
  static double MathAbs(double x){return Math.Abs(x);}
  static double MathMax(double a,double b){return Math.Max(a,b);}
  static double MathCeil(double x){return Math.Ceiling(x);}
+ static double MathRound(double x){return Math.Round(x,MidpointRounding.AwayFromZero);}
  static double MathFloor(double x){return Math.Floor(x);}
  static double NormalizeDouble(double x,int digits){return Math.Round(x,digits);}
  static string IntegerToString(long x){return x.ToString();}
@@ -75,8 +76,8 @@ public static class FillProbe {
    public uint ResultRetcode(){return Reject ? 10016 : TRADE_RETCODE_DONE;}
    public string ResultRetcodeDescription(){return "test rejection";}
  }
- public static ManualExecution Run(bool follow,double submitted,double offset=0){
-   var e=new ManualExecution{deal=1,order=7,buy=IsBuy,follow=follow,distance=5,stopOffset=offset,pending=true,started=999,expectedSL=submitted};
+ public static ManualExecution Run(bool follow,double submitted,double offset=0,double rr=0,double originalTP=115){
+   var e=new ManualExecution{deal=1,order=7,buy=IsBuy,follow=follow,distance=5,stopOffset=offset,pending=true,started=999,expectedSL=submitted,targetRR=rr,expectedTP=originalTP};
    ManualExecApply(e);
    return e;
  }
@@ -117,3 +118,22 @@ if($e.status -ne 'reanchored_to_fill' -or $e.finalSL -ne 96.3){throw "BUY spread
 $e=[FillProbe]::Run($true,105,0.2)
 if($e.status -ne 'reanchored_to_fill' -or $e.finalSL -ne 103.7){throw "SELL spread offset re-anchor wrong: $($e.status) $($e.finalSL)"}
 Write-Output 'PASS: fill-relative BUY/SELL distance, tick rounding, exact ticket, TP preserved, legacy mode, foreign/deal race, freeze level, rejected modification and spread offset re-anchor.'
+# Execute the production fill handler with no broker and the journal disabled.
+[FillProbe]::IsBuy=$true; [FillProbe]::Fill=101.5; [FillProbe]::Stop=95; [FillProbe]::Target=115
+$e=[FillProbe]::Run($false,95,0,2.5)
+if($e.finalSL -ne 95 -or [FillProbe]::SentTP -ne 117.8 -or $e.expectedTP -ne 117.8){throw 'BUY fixed stop did not use actual fill and 2.5R'}
+$e=[FillProbe]::Run($true,95,0.2,4.25)
+if($e.finalSL -ne 96.3 -or [FillProbe]::SentTP -ne 123.6){throw 'BUY spread + fill distance failed'}
+[FillProbe]::IsBuy=$false; [FillProbe]::Fill=98.5; [FillProbe]::Stop=105; [FillProbe]::Target=85
+$e=[FillProbe]::Run($false,105,0,3,85)
+if($e.finalSL -ne 105 -or [FillProbe]::SentTP -ne 79){throw 'SELL fixed stop failed'}
+$e=[FillProbe]::Run($true,105,0.2,2.5,85)
+if($e.finalSL -ne 103.7 -or [FillProbe]::SentTP -ne 85.5){throw 'SELL spread + fill distance failed'}
+$attempts=[FillProbe]::Attempts
+[FillProbe]::Stop=105;[FillProbe]::Target=83
+$e=[FillProbe]::Run($false,105,0,3,85)
+if($e.status -ne 'tp_changed_before_adjustment' -or [FillProbe]::Attempts -ne $attempts){throw 'Trader TP edit overwritten'}
+$ea=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\MambaFx_SR_v9_EA.mq5'))
+$manual=[regex]::Match($ea,'(?s)void ManualOpen\(.*?(?=void ManualBreakeven)').Value
+if(!$manual.Contains('double rr=InpPTP ? InpTP3_R : InpManRR;') -or !$manual.Contains('ManualRiskTarget(buy,px,sl,rr,') -or !$manual.Contains('execution.targetRR=fixedRisk && rr>0 ? rr : 0;') -or ($manual -split 'ManualExecution execution;')[0] -match 'g_planTPCustom|PlanTarget\('){throw 'Live B/S must ignore custom planner TP'}
+'PASS: B/S ignores DNA and dragged targets, uses configured RR after slippage, protects later edits.'

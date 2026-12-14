@@ -20,7 +20,7 @@ if($ea -notmatch 'if\(!InpBacktestMode && InpFixedRisk && reopenPlan\)'){throw '
 $manual=[regex]::Match($ea,'(?s)void ManualOpen\(.*?(?=void ManualBreakeven)').Value
 foreach($required in @('bool fixedRisk=InpFixedRisk && !InpBacktestMode;',
  'lots=InpBacktestMode ? InpBacktestLots : InpManLots',
- 'if(fixedRisk)', 'if(fixedRisk && g_planTPCustom',
+ 'if(fixedRisk)', 'tp=ManualRiskTarget(buy,px,sl,rr,',
  'MathAbs(lots/step-MathRound(lots/step))>1e-7', 'if(!GuardAllow(buy)) return;')) {
  if(!$manual.Contains($required)){throw "Missing trading mode behavior: $required"}
 }

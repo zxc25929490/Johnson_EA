@@ -1,5 +1,5 @@
 // A market order is submitted with a protective SL. The optional second step
-// reanchors that SL to the fill of this exact order, never to a symbol's first ticket.
+// aligns the stop and configured RR with this exact fill, never another ticket.
 struct ManualExecution
   {
    ulong order,deal,positionId,started;
@@ -7,7 +7,7 @@ struct ManualExecution
    bool buy,follow,pending,owned;
    double distance,stopOffset,pipSize,planEntry,planSL,planTP;
    double bid,ask,reference,requestedSL,requestedTP,lots;
-   double fillPrice,expectedSL,finalSL;
+   double fillPrice,expectedSL,finalSL,targetRR,expectedTP;
    string mode,status,context;
   };
 ManualExecution g_manualExec[];
@@ -20,6 +20,14 @@ double ManualDistanceStop(bool buy,double entry,double distance,double tick,int 
    if(!MathIsValidNumber(raw)) return 0;
    double sl=NormalizeDouble((buy ? MathCeil(raw-1e-8) : MathFloor(raw+1e-8))*tick,digits);
    return sl>0 && (buy ? sl<entry : sl>entry) ? sl : 0;
+  }
+
+double ManualRiskTarget(bool buy,double entry,double sl,double rr,double tick,int digits)
+  {
+   double risk=buy ? entry-sl : sl-entry;
+   if(entry<=0 || sl<=0 || risk<=0 || rr<=0 || tick<=0) return 0;
+   double target=NormalizeDouble(MathRound((entry+(buy ? 1 : -1)*risk*rr)/tick)*tick,digits);
+   return MathIsValidNumber(target) && target>0 && (buy ? target>entry : target<entry) ? target : 0;
   }
 
 int ManualExecForPosition(ulong positionId)
@@ -67,7 +75,7 @@ void ManualExecApply(ManualExecution &e)
    if(GetTickCount64()-e.started>30000)
      {
       e.pending=false; e.status="fill_not_confirmed";
-      if(e.follow) ManualExecWarn("未能確認成交後 SL，請核對持倉原保護 SL");
+      if(e.follow || e.targetRR>0) ManualExecWarn("未能確認成交後 SL / TP，請核對持倉");
       return;
      }
    if(e.positionId==0 && e.deal>0 && HistoryDealSelect(e.deal) &&
@@ -95,7 +103,7 @@ void ManualExecApply(ManualExecution &e)
    if(ready<0)
      {
       e.status="position_already_changed";
-      if(e.follow) ManualExecWarn("持倉已有其他成交，未自動移動 SL");
+      if(e.follow || e.targetRR>0) ManualExecWarn("持倉已有其他成交，未自動移動 SL / TP");
       return;
      }
    e.owned=true;
@@ -103,33 +111,42 @@ void ManualExecApply(ManualExecution &e)
    double current=PositionGetDouble(POSITION_SL);
    e.finalSL=current;
    e.status=e.follow ? "initial_sl_retained" : "not_requested";
-   if(e.follow)
+   if(e.follow || e.targetRR>0)
      {
       double tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
       if(tick<=0) tick=_Point;
-      // stopOffset = spread at send: keeps the planned room on the Bid chart after re-anchoring.
-      double desired=ManualDistanceStop(e.buy,e.fillPrice,e.distance+e.stopOffset,tick,_Digits);
-      if(desired>0 && MathAbs(current-desired)<tick/2)
+      double oldTP=PositionGetDouble(POSITION_TP);
+      // Snapshot the requested ratio. Never replace a subsequent trader edit.
+      double desired=e.follow ? ManualDistanceStop(e.buy,e.fillPrice,e.distance+e.stopOffset,tick,_Digits) : current;
+      bool moveSL=e.follow && MathAbs(current-desired)>=tick/2;
+      double target=e.targetRR>0 ? ManualRiskTarget(e.buy,e.fillPrice,desired,e.targetRR,tick,_Digits) : oldTP;
+      bool moveTP=e.targetRR>0 && MathAbs(oldTP-target)>=tick/2;
+      if(MathAbs(current-e.expectedSL)>=tick/2)
+        { e.status="sl_changed_before_adjustment"; ManualExecWarn("SL 已變更，未覆蓋現有 SL / TP"); }
+      else if(e.targetRR>0 && MathAbs(oldTP-e.expectedTP)>=tick/2)
+        { e.status="tp_changed_before_adjustment"; ManualExecWarn("TP 已變更，未覆蓋現有 SL / TP"); }
+      else if(desired<=0 || (e.targetRR>0 && target<=0))
+        { e.status="invalid_fill_levels"; ManualExecWarn("成交後價位無效，請核對 SL / TP"); }
+      else if(!moveSL && !moveTP)
         { e.status="distance_already_set"; e.expectedSL=current; }
-      else if(MathAbs(current-e.expectedSL)>=tick/2)
-        { e.status="sl_changed_before_adjustment"; ManualExecWarn("SL 已變更，未覆蓋現有 SL"); }
       else
         {
          MqlTick quote;
          double minDistance=MathMax(SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL),
                                     SymbolInfoInteger(_Symbol,SYMBOL_TRADE_FREEZE_LEVEL))*_Point;
-         if(desired<=0 || !SymbolInfoTick(_Symbol,quote) || quote.bid<=0 || quote.ask<=0 ||
-            (e.buy ? desired>=quote.bid || quote.bid-desired<minDistance : desired<=quote.ask || desired-quote.ask<minDistance))
-           { e.status="broker_distance_or_quote"; ManualExecWarn("成交後 SL 不符合券商距離，保留原 SL"); }
+         if(!SymbolInfoTick(_Symbol,quote) || quote.bid<=0 || quote.ask<=0 ||
+            (e.buy ? desired>=quote.bid || quote.bid-desired<minDistance : desired<=quote.ask || desired-quote.ask<minDistance) ||
+            (moveTP && (e.buy ? target<=quote.bid || target-quote.bid<minDistance : target>=quote.ask || quote.ask-target<minDistance)))
+           { e.status="broker_distance_or_quote"; ManualExecWarn("成交後 SL / TP 不符合券商距離，保留原設定"); }
          else
            {
             CTrade t;
             t.SetExpertMagicNumber(InpMagic+1);
-            bool sent=t.PositionModify(ticket,desired,PositionGetDouble(POSITION_TP));
+            bool sent=t.PositionModify(ticket,desired,target);
             if(sent && (t.ResultRetcode()==TRADE_RETCODE_DONE || t.ResultRetcode()==TRADE_RETCODE_NO_CHANGES))
-              { e.status="reanchored_to_fill"; e.expectedSL=desired; e.finalSL=desired; }
+              { e.status="reanchored_to_fill"; e.expectedSL=desired; e.finalSL=desired; e.expectedTP=target; }
             else
-              { e.status="modify_rejected_"+IntegerToString(t.ResultRetcode()); ManualExecWarn("成交後 SL 調整失敗，保留原 SL："+t.ResultRetcodeDescription()); }
+              { e.status="modify_rejected_"+IntegerToString(t.ResultRetcode()); ManualExecWarn("成交後 SL / TP 調整失敗，保留原設定："+t.ResultRetcodeDescription()); }
            }
         }
      }
@@ -138,10 +155,10 @@ void ManualExecApply(ManualExecution &e)
 
 void ManualExecRegister(ManualExecution &e,ulong order,ulong deal)
   {
-   if(!e.follow && (!TN_Enable || InpBacktestMode)) return;
+   if(!e.follow && e.targetRR<=0 && (!TN_Enable || InpBacktestMode)) return;
    if(order==0 && deal==0)
-     { if(e.follow) ManualExecWarn("未取得成交識別，保留原保護 SL"); return; }
-   e.order=order; e.deal=deal; e.started=GetTickCount64(); e.pending=true; e.expectedSL=e.requestedSL;
+     { if(e.follow || e.targetRR>0) ManualExecWarn("未取得成交識別，保留原 SL / TP"); return; }
+   e.order=order; e.deal=deal; e.started=GetTickCount64(); e.pending=true; e.expectedSL=e.requestedSL; e.expectedTP=e.requestedTP;
    if(ArraySize(g_manualExec)>=128) ArrayRemove(g_manualExec,0,1);
    int at=ArraySize(g_manualExec);
    ArrayResize(g_manualExec,at+1);

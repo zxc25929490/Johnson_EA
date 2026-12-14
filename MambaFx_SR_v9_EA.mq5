@@ -849,7 +849,7 @@ void ManualOpen(bool buy)
       if(tick<=0) tick=_Point;
       planDistance=buy ? g_planEntries[side]-g_planStops[side] : g_planStops[side]-g_planEntries[side];
       if(!SpreadOrderLevels(buy,follow,quote.bid,quote.ask,g_planEntries[side],g_planStops[side],
-                            g_planTPCustom[side],PlanTarget(side),rr,tick,_Digits,sl,tp,stopOffset))
+                            false,0,0,tick,_Digits,sl,tp,stopOffset))
         { GuardMessage("未下單：規劃停損無效或現價已越過停損",clrTomato); return; }
       if(!RiskLots(buy,px,sl,g_planRisk,lots,loss,why))
         { GuardMessage("未下單："+why,clrTomato); return; }
@@ -874,8 +874,13 @@ void ManualOpen(bool buy)
    double baseLots=lots;
    if(!DayScaleLots(baseLots,fixedRisk,lots,why))
      { GuardMessage("未下單："+why,clrTomato); return; }
-   if(spreadStops) {} // SL / TP already converted from the Bid chart
-   else if(fixedRisk && g_planTPCustom[buy ? 0 : 1]) tp=PlanTarget(buy ? 0 : 1);
+   // The plan provides the stop. Calculate R from executable prices, including spread.
+   if(fixedRisk)
+     {
+      double size=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+      tp=ManualRiskTarget(buy,px,sl,rr,size>0?size:_Point,_Digits);
+      if(rr>0 && tp<=0) { GuardMessage("未下單：依設定算出的 TP 無效",clrTomato); return; }
+     }
    else if(sl>0 && rr>0) tp=TradePrice(px+(buy ? 1 : -1)*MathAbs(px-sl)*rr);
    double stopDistance=SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL)*_Point;
    if((sl>0 && (buy ? sl>=quote.bid || quote.bid-sl<stopDistance : sl<=quote.ask || sl-quote.ask<stopDistance)) ||
@@ -901,7 +906,8 @@ void ManualOpen(bool buy)
    execution.buy=buy; execution.follow=follow; execution.distance=planDistance; execution.stopOffset=stopOffset; execution.pipSize=PlanPipSize();
    execution.planEntry=fixedRisk ? g_planEntries[side] : 0;
    execution.planSL=fixedRisk ? g_planStops[side] : 0;
-   execution.planTP=fixedRisk ? PlanTarget(side) : 0;
+   execution.planTP=fixedRisk ? PlanTarget(side) : 0; // Preview metadata only, never used to price the order.
+   execution.targetRR=fixedRisk && rr>0 ? rr : 0;
    execution.bid=quote.bid; execution.ask=quote.ask; execution.reference=px;
    execution.requestedSL=sl; execution.requestedTP=tp; execution.lots=lots;
    execution.mode=follow ? "fill_distance" : (fixedRisk ? "fixed_plan_sl" : "manual_distance");
