@@ -1,4 +1,4 @@
-﻿# EA 9.39 / TradingNote MT5 Journal v6
+﻿# EA 9.40 / TradingNote MT5 Journal v6
 
 ## 鍵盤與規劃顯示
 
