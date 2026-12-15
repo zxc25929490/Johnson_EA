@@ -48,4 +48,29 @@ if([TesterSpeedProbe]::g_stateDirection -ne 1){throw 'Custom threshold ignored'}
 if(!$indicator.Contains('if(MQLInfoInteger(MQL_TESTER) && rates_total>0) SpeedTesterUpdate(time[0]);')){throw 'Sampler not connected to tester OnCalculate'}
 $overlay=[IO.File]::ReadAllText((Join-Path $root 'TickSpeedOverlay_MT5.mqh'))
 if(!$overlay.Contains('g_speedIndicatorName,InpSpeedPoint,InpSpeedThr)')){throw 'EA threshold/point not passed to indicator'}
-Write-Output 'PASS: production tester sampler works without chart events; up/down, strict threshold, reset, rollover, duplicate timestamps and custom inputs match EA rules. No orders sent.'
+# Dual replay draws its own candles on a canvas over the chart, so the overlay indicator is hidden there.
+# The newest candle in each pane takes the same up/down colour by the same strict threshold.
+$view=[IO.File]::ReadAllText((Join-Path $root 'ReplayView_MT5.mqh'))
+$pick=[regex]::Match($view,'(?s)int ReplaySpeedHighlight\(.*?(?=\r?\nvoid ReplayPane)').Value
+if(!$pick){throw 'Missing replay candle highlight rule'}
+$pick=$pick.Replace('int ReplaySpeedHighlight(','public static int ReplaySpeedHighlight(')
+$replayShim=@'
+public static class ReplaySpeedProbe {
+ public static bool InpSpeedShow=true;
+ public static double InpSpeedThr=10;
+ const double EMPTY_VALUE=double.MaxValue;
+'@
+Add-Type -TypeDefinition ($replayShim+$threshold+$pick+'}')
+$replayCases=@(
+ @($true,20.0,1,1), @($true,20.0,-1,-1), @($true,10.0,1,0), @($true,5.0,-1,0),
+ @($false,20.0,1,0) # an older candle, or a pane without its current bar, keeps the native colours
+)
+foreach($case in $replayCases){
+ if([ReplaySpeedProbe]::ReplaySpeedHighlight($case[0],$case[1],$case[2]) -ne $case[3]){throw "Wrong replay candle highlight for $($case -join ',')"}
+}
+if([ReplaySpeedProbe]::ReplaySpeedHighlight($true,[double]::MaxValue,1) -ne 0){throw 'No tick yet must stay native'}
+[ReplaySpeedProbe]::InpSpeedShow=$false
+if([ReplaySpeedProbe]::ReplaySpeedHighlight($true,20.0,1) -ne 0){throw 'Speed display off must stay native'}
+if(!$view.Contains('int hot=ReplaySpeedHighlight(i==n-1 && rates[i].time==end,speed,peer?replayDirection:g_lastDir);')){throw 'Replay candles do not use the highlight rule'}
+if(!$view.Contains('ColorToARGB(SpeedDirectionColor(hot))')){throw 'Replay highlight must use the live overlay colours'}
+Write-Output 'PASS: production tester sampler works without chart events; up/down, strict threshold, reset, rollover, duplicate timestamps and custom inputs match EA rules; dual replay candles highlight like live. No orders sent.'

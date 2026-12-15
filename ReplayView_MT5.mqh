@@ -188,6 +188,13 @@ void ReplayCard(int left,bool peer,int width)
 MqlTick replayPrev;
 double replayRate=0;
 int replayDirection=0;
+// The canvas covers the chart, so the live speed overlay is hidden here; the newest candle
+// takes the same colour by the same strict threshold while its latest tick is fast.
+int ReplaySpeedHighlight(bool current,double speed,int direction)
+  {
+   if(!current || !InpSpeedShow || speed==EMPTY_VALUE) return 0;
+   return SpeedHighlightDirection(speed,InpSpeedThr,direction);
+  }
 void ReplayPane(int side,int width,datetime end)
   {
    bool peer=side==1;
@@ -235,14 +242,18 @@ void ReplayPane(int side,int width,datetime end)
       if((t/ax.sec)%MathMax(4,58/ax.step)==0 && x>ax.x+18)
          replayView.TextOut(x,ax.b+1,TimeToString(t,TIME_MINUTES),0xFFFFFFFF,TA_CENTER);
      }
+   double speed=peer?replayRate:g_lastSpeed;
    for(int i=0;i<n;i++)
      {
       int x=ax.X(rates[i].time),d=MathMax(1,ax.step/3);
       int a=ax.Y(rates[i].open),b=ax.Y(rates[i].close);
-      replayView.LineVertical(x,ax.Y(rates[i].high),ax.Y(rates[i].low),0xFF00FF00);
+      int hot=ReplaySpeedHighlight(i==n-1 && rates[i].time==end,speed,peer?replayDirection:g_lastDir);
+      uint edge=hot!=0 ? ColorToARGB(SpeedDirectionColor(hot)) : 0xFF00FF00;
+      uint fill=hot!=0 ? edge : (a<b?0xFFFFFFFF:0xFF000000);
+      replayView.LineVertical(x,ax.Y(rates[i].high),ax.Y(rates[i].low),edge);
       int top=MathMin(a,b),bt=MathMax(a,b);
-      replayView.FillRectangle(x-d,top,x+d,bt,a<b?0xFFFFFFFF:0xFF000000);
-      replayView.Rectangle(x-d,top,x+d,bt,0xFF00FF00);
+      replayView.FillRectangle(x-d,top,x+d,bt,fill);
+      replayView.Rectangle(x-d,top,x+d,bt,edge);
      }
    replayView.Rectangle(ax.x,ax.y,ax.r,ax.b,0xFFE3EBF1);
    int py=ax.Y(rates[n-1].close);
@@ -251,7 +262,6 @@ void ReplayPane(int side,int width,datetime end)
    replayView.TextOut(ax.r+3,py-7,DoubleToString(rates[n-1].close,ax.dec),0xFF000000);
    replayView.TextOut(ax.x+5,ax.y+3,s+","+tf+"   "+SymbolInfoString(s,SYMBOL_DESCRIPTION),0xFFFFFFFF);
    replayView.TextOut(ax.r-6,ax.y+3,"MambaFx_SR_v9_EA",0xFFFFFFFF,TA_RIGHT);
-   double speed=peer?replayRate:g_lastSpeed;
    if(InpSpeedShow && speed!=EMPTY_VALUE)
      {
       replayView.FontSet("Segoe UI Bold",18);
