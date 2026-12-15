@@ -236,6 +236,29 @@ void TJ_Tick()
    if(tjEnabled && tjPending!="" && GetTickCount64()>=tjRetryAfter) TJ_Flush();
   }
 
+// Filename-safe symbol for per-run context files; the file content keeps the real symbol.
+string TJFileSymbol(string symbol)
+  {
+   string res="";
+   for(int i=0;i<StringLen(symbol);i++)
+     {
+      ushort c=StringGetCharacter(symbol,i);
+      bool keep=(c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='_' || c=='-';
+      res+=keep ? ShortToString(c) : "_";
+     }
+   return res;
+  }
+
+bool TJContextOn() { return tjEnabled; }
+
+// Per-run price tape and breakout simulation files, named by the same run id as the TN7 journal.
+string TJContextPath(string kind,string symbol)
+  {
+   if(!tjEnabled) return "";
+   FolderCreate("TradingNote\\Trades\\context",FILE_COMMON);
+   return "TradingNote\\Trades\\context\\TN-"+kind+"-"+tjRun+"-"+TJFileSymbol(symbol)+".tsv";
+  }
+
 void TJ_Init()
   {
    tjEnabled=InpJournalExport && MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_OPTIMIZATION);

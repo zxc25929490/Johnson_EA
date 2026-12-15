@@ -91,7 +91,7 @@ int    g_bsWritten=0;          // rows already in the file for today
 string g_bsCapture="";
 
 bool BreakSimActive()
-  { return InpBreakSim && !InpBacktestMode && !MQLInfoInteger(MQL_TESTER); }
+  { return InpBreakSim && ((!InpBacktestMode && !MQLInfoInteger(MQL_TESTER)) || TJContextOn()); }
 
 string BreakSimPath()
   {
@@ -99,6 +99,10 @@ string BreakSimPath()
    StringReplace(symbol,"/","_"); StringReplace(symbol,"\\","_"); StringReplace(symbol,":","_");
    return "TradingNote_MT5_BreakoutSim_"+symbol+".tsv";
   }
+
+// Tester runs that export TN7 write a per-run file in Common\Files; live keeps its own file.
+string BreakSimFile() { return TJContextOn() ? TJContextPath("sim",_Symbol) : BreakSimPath(); }
+int BreakSimFlags() { return TJContextOn() ? FILE_COMMON : 0; }
 
 string BreakSimHeader()
   {
@@ -143,8 +147,8 @@ void BreakSimWrite(string record,int bit,long msc,bool live)
                (exitRow ? g_bs.reason : "")+"\t"+
                (entered && (exitRow || record=="BE") ? BreakSimNum(g_bs.mfe,4)+"\t"+BreakSimNum(g_bs.mae,4) : "\t")+"\t"+
                BreakSimClean(AccountInfoString(ACCOUNT_SERVER));
-   int h=FileOpen(BreakSimPath(),FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
-   if(h==INVALID_HANDLE) { Print("[Mamba sim] cannot open ",BreakSimPath(),": ",GetLastError()); return; }
+   int h=FileOpen(BreakSimFile(),FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|BreakSimFlags());
+   if(h==INVALID_HANDLE) { Print("[Mamba sim] cannot open ",BreakSimFile(),": ",GetLastError()); return; }
    if(FileSize(h)==0) FileWriteString(h,BreakSimHeader()+"\r\n");
    FileSeek(h,0,SEEK_END);
    FileWriteString(h,line+"\r\n");
@@ -174,11 +178,23 @@ void BreakSimSettings()
 // Copies both P sides; called on every pre-open tick so the last one before 09:30 wins.
 void BreakSimCapture(string how)
   {
-   PlanEnsure();
-   g_bs.buyEntry=g_planEntries[0]; g_bs.buyStop=g_planStops[0];
-   g_bs.sellEntry=g_planEntries[1]; g_bs.sellStop=g_planStops[1];
-   g_bs.buyCustom=g_planTPCustom[0]; g_bs.buyTP=g_planTPCustom[0] ? g_planTP[0] : 0;
-   g_bs.sellCustom=g_planTPCustom[1]; g_bs.sellTP=g_planTPCustom[1] ? g_planTP[1] : 0;
+   double entry,stop,tp;
+   bool custom;
+   if(ReplayPlanLevels(0,0,entry,stop,tp,custom))
+     {
+      // Dual replay keeps its P per pane; the left pane is this chart's symbol.
+      g_bs.buyEntry=entry; g_bs.buyStop=stop; g_bs.buyCustom=custom; g_bs.buyTP=custom ? tp : 0;
+      ReplayPlanLevels(0,1,entry,stop,tp,custom);
+      g_bs.sellEntry=entry; g_bs.sellStop=stop; g_bs.sellCustom=custom; g_bs.sellTP=custom ? tp : 0;
+     }
+   else
+     {
+      PlanEnsure();
+      g_bs.buyEntry=g_planEntries[0]; g_bs.buyStop=g_planStops[0];
+      g_bs.sellEntry=g_planEntries[1]; g_bs.sellStop=g_planStops[1];
+      g_bs.buyCustom=g_planTPCustom[0]; g_bs.buyTP=g_planTPCustom[0] ? g_planTP[0] : 0;
+      g_bs.sellCustom=g_planTPCustom[1]; g_bs.sellTP=g_planTPCustom[1] ? g_planTP[1] : 0;
+     }
    BreakSimSettings();
    g_bsCaptured=true; g_bsCapture=how;
   }
@@ -189,7 +205,7 @@ void BreakSimNewDay(int key)
    g_bs.side=-1;
    g_bsDay=key; g_bsCaptured=false; g_bsStarted=false; g_bsReplay=false; g_bsWritten=0; g_bsCapture="";
    // Rows already written today (EA restarted): restore the plan and replay the missed ticks.
-   int h=FileOpen(BreakSimPath(),FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE);
+   int h=FileOpen(BreakSimFile(),FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE|BreakSimFlags());
    if(h==INVALID_HANDLE) return;
    string day=BreakSimDayText(key);
    while(!FileIsEnding(h))

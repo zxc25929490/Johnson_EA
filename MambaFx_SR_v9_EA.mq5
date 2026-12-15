@@ -379,6 +379,11 @@ void ResetAll()
 #include "ManualSend_MT5.mqh"
 #include "SpreadStops_MT5.mqh"
 #include "DailyLock_MT5.mqh"
+// Defined after the tester journal and dual replay includes; the tape and breakout simulation use them.
+bool TJContextOn();
+string TJContextPath(string kind,string symbol);
+string ReplayPeerSymbol();
+bool ReplayPlanLevels(int pane,int d,double &entry,double &sl,double &tp,bool &custom);
 #include "BreakoutSim_MT5.mqh"
 #include "PriceTape_MT5.mqh"
 #include "TVDrawings_MT5.mqh"

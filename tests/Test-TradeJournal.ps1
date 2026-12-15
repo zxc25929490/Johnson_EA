@@ -130,4 +130,17 @@ $checks=@'
 Add-Type -TypeDefinition ($shim+[Environment]::NewLine+$types+[Environment]::NewLine+$body+[Environment]::NewLine+$checks) -Language CSharp
 $content=[TradeJournalProbe]::Exercise()
 if($FixturePath){[IO.File]::WriteAllText($FixturePath,$content,[System.Text.UTF8Encoding]::new($false))}
-'PASS: TN7 per-symbol quote windows, partial exits, broker charges, MAE/MFE and TSV rows.'
+# Context files carry the run id and a filename-safe symbol; the app maps them back by symbol key.
+$fileSymbol=[regex]::Match($journal,'(?s)string TJFileSymbol\(string symbol\).*?\n  \}').Value
+if(!$fileSymbol -or !$journal.Contains('"TradingNote\\Trades\\context\\TN-"+kind+"-"+tjRun+"-"+TJFileSymbol(symbol)+".tsv"') -or
+   !$journal.Contains('if(!tjEnabled) return "";')){throw 'Missing TN7 context path'}
+Add-Type -Language CSharp -TypeDefinition (@'
+public static class ContextProbe {
+ static int StringLen(string s){return s.Length;}
+ static ushort StringGetCharacter(string s,int i){return s[i];}
+ static string ShortToString(ushort c){return ((char)c).ToString();}
+'@+$fileSymbol.Replace('string TJFileSymbol','public static string TJFileSymbol')+'}')
+foreach($case in @(@('US30.cash','US30_cash'),@('a/b:c','a_b_c'),@('NAS100','NAS100'),@('X-1_y','X-1_y'))){
+ if([ContextProbe]::TJFileSymbol($case[0]) -ne $case[1]){throw "TJFileSymbol $($case[0])"}
+}
+'PASS: TN7 per-symbol quote windows, partial exits, broker charges, MAE/MFE, TSV rows and context paths.'

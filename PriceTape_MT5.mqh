@@ -65,7 +65,8 @@ int  g_tapeFailKey[], g_tapeFailN[];
 uint g_tapeLastAt=0;
 bool g_tapeLoaded=false;
 
-bool TapeActive() { return InpTape && !InpBacktestMode && !MQLInfoInteger(MQL_TESTER); }
+// Live, plus tester runs that export TN7: TradingNote computes max R and the post-entry path from it.
+bool TapeActive() { return InpTape && ((!InpBacktestMode && !MQLInfoInteger(MQL_TESTER)) || TJContextOn()); }
 
 string TapePath()
   {
@@ -94,6 +95,7 @@ void TapeMark(int key) { int n=ArraySize(g_tapeDays); ArrayResize(g_tapeDays,n+1
 void TapeLoad()
   {
    ArrayResize(g_tapeDays,0);
+   if(TJContextOn()) return; // each tester run starts a new file
    int h=FileOpen(TapePath(),FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE);
    if(h==INVALID_HANDLE) return;
    while(!FileIsEnding(h))
@@ -117,13 +119,17 @@ int TapeFails(int key,bool add)
   }
 
 // false = history not available yet, retry later
-bool TapeWriteDay(int key,datetime midET)
+bool TapeWriteDay(int key,datetime midET,string symbol)
   {
+   int digits=(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS);
+   double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   string path=TJContextOn() ? TJContextPath("tape",symbol) : TapePath();
+   int common=TJContextOn() ? FILE_COMMON : 0;
    long startSrv=(long)ETToSrv(midET+9*3600+25*60);
    long startMsc=startSrv*1000, endMsc=(startSrv+TAPE_TOTAL_SECONDS)*1000-1;
    MqlTick ticks[];
    ResetLastError();
-   int n=CopyTicksRange(_Symbol,ticks,COPY_TICKS_INFO,(ulong)startMsc,(ulong)endMsc);
+   int n=CopyTicksRange(symbol,ticks,COPY_TICKS_INFO,(ulong)startMsc,(ulong)endMsc);
    int err=GetLastError();
    if(n<0 || (n==0 && err!=0)) { Print("[Mamba tape] ",TapeDayText(key)," history not ready (",err,"), retry later"); return false; }
    double bid[],ask[];
@@ -132,24 +138,24 @@ bool TapeWriteDay(int key,datetime midET)
    for(int i=0;i<n;i++) { bid[i]=ticks[i].bid; ask[i]=ticks[i].ask; msc[i]=ticks[i].time_msc; }
    long base=0;
    int used=0;
-   string data=TapeEncode(bid,ask,msc,n,startMsc,TAPE_FINE_SECONDS,TAPE_COARSE_STEP,TAPE_TOTAL_SECONDS,_Point,base,used);
+   string data=TapeEncode(bid,ask,msc,n,startMsc,TAPE_FINE_SECONDS,TAPE_COARSE_STEP,TAPE_TOTAL_SECONDS,point,base,used);
    string quality=used==0 ? "no_ticks" : "complete";
    if(used>0 && msc[0]>startMsc+600000) quality="late_ticks";
    if(used>0 && msc[n-1]<endMsc-1800000) quality=quality=="complete" ? "early_end" : quality+"+early_end";
    if(n>0 && err!=0) quality=quality+"+partial";
    string server=AccountInfoString(ACCOUNT_SERVER);
    StringReplace(server,"\t"," ");
-   string line="1\t"+_Symbol+"\t"+TapeDayText(key)+"\t"+IntegerToString(startSrv)+"\t"+
+   string line="1\t"+symbol+"\t"+TapeDayText(key)+"\t"+IntegerToString(startSrv)+"\t"+
                IntegerToString(TAPE_FINE_SECONDS)+"\t"+IntegerToString(TAPE_COARSE_STEP)+"\t"+IntegerToString(TAPE_TOTAL_SECONDS)+"\t"+
-               IntegerToString(_Digits)+"\t"+DoubleToString(_Point,_Digits)+"\t"+IntegerToString(base)+"\t"+
+               IntegerToString(digits)+"\t"+DoubleToString(point,digits)+"\t"+IntegerToString(base)+"\t"+
                IntegerToString(used)+"\t"+quality+"\t"+server+"\t"+data;
-   int h=FileOpen(TapePath(),FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_SHARE_READ);
-   if(h==INVALID_HANDLE) { Print("[Mamba tape] cannot open ",TapePath(),": ",GetLastError()); return false; }
+   int h=FileOpen(path,FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|common);
+   if(h==INVALID_HANDLE) { Print("[Mamba tape] cannot open ",path,": ",GetLastError()); return false; }
    if(FileSize(h)==0) FileWriteString(h,TapeHeader()+"\r\n");
    FileSeek(h,0,SEEK_END);
    FileWriteString(h,line+"\r\n");
    FileClose(h);
-   Print("[Mamba tape] ",_Symbol," ",TapeDayText(key)," saved: ",used," ticks, ",quality);
+   Print("[Mamba tape] ",symbol," ",TapeDayText(key)," saved: ",used," ticks, ",quality);
    return true;
   }
 
@@ -168,18 +174,27 @@ void TapeTick()
    int hhmm=t.hour*100+t.min;
    bool session=hhmm>=900 && hhmm<1601;
    datetime midET=et-et%86400;
-   for(int back=0;back<=MathMax(0,InpTapeBackfillDays);back++)
+   // A fast tester can pass 16:01 ET between two checks, so it looks back over a weekend.
+   int last=TJContextOn() ? 3 : MathMax(0,InpTapeBackfillDays);
+   string peer=TJContextOn() ? ReplayPeerSymbol() : "";
+   int symbols=peer=="" ? 1 : 2;
+   for(int back=0;back<=last;back++)
      {
       datetime dayET=midET-back*86400;
       MqlDateTime d;
       TimeToStruct(dayET,d);
       if(d.day_of_week==0 || d.day_of_week==6) continue;
       int key=TapeKey(dayET);
-      if(TapeHas(key) || TapeFails(key,false)>=3) continue;
-      if(back==0 && hhmm<1601) continue;
-      if(back>0 && session) return;
-      if(TapeWriteDay(key,dayET)) TapeMark(key);
-      else TapeFails(key,true);
-      return;
+      for(int s=0;s<symbols;s++)
+        {
+         // Live records this chart only; a dual replay also records the right pane's symbol.
+         int mark=key+s*100000000;
+         if(TapeHas(mark) || TapeFails(mark,false)>=3) continue;
+         if(back==0 && hhmm<1601) continue;
+         if(back>0 && session && !TJContextOn()) return;
+         if(TapeWriteDay(key,dayET,s==0 ? _Symbol : peer)) TapeMark(mark);
+         else TapeFails(mark,true);
+         return;
+        }
      }
   }

@@ -52,8 +52,16 @@ $ea=[IO.File]::ReadAllText((Join-Path $root 'MambaFx_SR_v9_EA.mq5'))
 Expect 'Included' ($ea.Contains('#include "PriceTape_MT5.mqh"'))
 $timer=[regex]::Match($ea,'(?s)void OnTimer\(\).*?\n  \}').Value
 Expect 'Runs on the timer' ($timer.Contains('TapeTick();'))
-Expect 'Live only' ($tape.Contains('InpTape && !InpBacktestMode && !MQLInfoInteger(MQL_TESTER)'))
-Expect 'Backfill waits outside the session' ($tape.Contains('if(back>0 && session) return;'))
+Expect 'Live, plus tester runs that export TN7' ($tape.Contains('InpTape && ((!InpBacktestMode && !MQLInfoInteger(MQL_TESTER)) || TJContextOn())'))
+Expect 'Live backfill waits outside the session' ($tape.Contains('if(back>0 && session && !TJContextOn()) return;'))
+Expect 'Tester backfill covers a weekend only' ($tape.Contains('TJContextOn() ? 3 : MathMax(0,InpTapeBackfillDays)'))
+$live=[regex]::Match($tape,'(?s)string TapePath\(\).*?\n  \}').Value
+Expect 'Live tape path unchanged' ($live.Contains('return "TradingNote_MT5_Tape_"+symbol+".tsv";') -and $live.Contains('string symbol=_Symbol;'))
+Expect 'Tester tape goes to the per-run context file' ($tape.Contains('TJContextOn() ? TJContextPath("tape",symbol) : TapePath()'))
+Expect 'Tester tape is in Common\Files' ($tape.Contains('TJContextOn() ? FILE_COMMON : 0'))
+Expect 'Tester tape includes the replay peer' ($tape.Contains('ReplayPeerSymbol()'))
+$proto=[regex]::Match($ea,'(?s)bool TJContextOn\(\);.*?#include "BreakoutSim_MT5.mqh"').Value
+Expect 'Prototypes precede the context users' ($proto.Contains('string TJContextPath(string kind,string symbol);') -and $proto.Contains('string ReplayPeerSymbol();'))
 Expect 'Default ON' ($tape -match 'input bool InpTape=true;')
 Expect 'Never trades' (-not ($tape -match 'CTrade|OrderSend|PositionModify|\.Buy\(|\.Sell\('))
-Write-Output "PASS: $checks price tape checks; 1 s / 5 s buckets, Bid/Ask high-low delta encoding, invalid and out-of-range ticks skipped, 14-column file, timer wiring, live only, backfill outside the session. No orders sent."
+Write-Output "PASS: $checks price tape checks; 1 s / 5 s buckets, Bid/Ask high-low delta encoding, invalid and out-of-range ticks skipped, 14-column file, timer wiring, live plus tester context, live backfill outside the session. No orders sent."

@@ -1,5 +1,16 @@
 ﻿#include "ReplayFeed_MT5.mqh"
 #include "ReplayPlan_MT5.mqh"
+// Accessors for code included before the dual replay (price tape, breakout simulation).
+string ReplayPeerSymbol() { return replayActive ? InpReplayPeer : ""; }
+bool ReplayPlanLevels(int pane,int d,double &entry,double &sl,double &tp,bool &custom)
+  {
+   entry=0; sl=0; tp=0; custom=false;
+   if(!replayActive || pane<0 || pane>1 || d<0 || d>1) return false;
+   ReplayLevels p=planners[pane].levels[d];
+   if(p.entry<=0 || p.sl<=0) return false;
+   entry=p.entry; sl=p.sl; tp=p.tp; custom=p.customTP;
+   return true;
+  }
 // Dual visual tester only. Each command is bound to the visible plan and expires.
 string ReplaySubmit(int side,int d,double expectedSL)
   {

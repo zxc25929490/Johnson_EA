@@ -110,7 +110,13 @@ $ea=[IO.File]::ReadAllText((Join-Path $root 'MambaFx_SR_v9_EA.mq5'))
 Expect 'Included' ($ea.Contains('#include "BreakoutSim_MT5.mqh"'))
 $tick=[regex]::Match($ea,'(?s)void OnTick\(\).*?\n  \}').Value
 Expect 'Runs after LOCAL in OnTick' ($tick.IndexOf('BreakSimTick();') -gt $tick.IndexOf('LocalTick('))
-Expect 'Live only, never in tester or backtest mode' ($sim.Contains('InpBreakSim && !InpBacktestMode && !MQLInfoInteger(MQL_TESTER)'))
+Expect 'Live, plus tester runs that export TN7' ($sim.Contains('InpBreakSim && ((!InpBacktestMode && !MQLInfoInteger(MQL_TESTER)) || TJContextOn())'))
+$live=[regex]::Match($sim,'(?s)string BreakSimPath\(\).*?\n  \}').Value
+Expect 'Live sim path unchanged' ($live.Contains('return "TradingNote_MT5_BreakoutSim_"+symbol+".tsv";'))
+Expect 'Tester sim goes to the per-run context file' ($sim.Contains('TJContextOn() ? TJContextPath("sim",_Symbol) : BreakSimPath()'))
+Expect 'Every sim file open uses the switched path' (([regex]::Matches($sim,'FileOpen\(BreakSimPath\(\)')).Count -eq 0 -and ([regex]::Matches($sim,'FileOpen\(BreakSimFile\(\)')).Count -eq 2)
+$capture=[regex]::Match($sim,'(?s)void BreakSimCapture\(string how\).*?\n  \}').Value
+Expect 'Dual replay captures the left pane P' ($capture.Contains('ReplayPlanLevels(0,0,') -and $capture.Contains('ReplayPlanLevels(0,1,'))
 Expect 'Default ON' ($sim -match 'input bool InpBreakSim=true;')
 Expect 'Never trades' (-not ($sim -match 'CTrade|OrderSend|PositionModify|\.Buy\(|\.Sell\('))
-Write-Output "PASS: $checks breakout simulation checks; BUY/SELL trigger on the Bid chart, spread-aware SL/TP from production SpreadOrderLevels, breakeven, target, stop, gap, time exit, no trigger, crossed plan, absolute mode, custom TP, 39-column file and restore columns, live-only wiring. No orders sent."
+Write-Output "PASS: $checks breakout simulation checks; BUY/SELL trigger on the Bid chart, spread-aware SL/TP from production SpreadOrderLevels, breakeven, target, stop, gap, time exit, no trigger, crossed plan, absolute mode, custom TP, 39-column file and restore columns, live plus tester context wiring. No orders sent."
