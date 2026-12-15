@@ -14,6 +14,19 @@ foreach($snippet in 'planners[side].levels[d]','planners[side].Target(d,filled,s
 foreach($snippet in 'AutoBreakevenFor(InpReplayPeer,true)','PartialTakeProfitFor(InpReplayPeer,true)','g_ptRisk[idx] = MathAbs(entry - sl)','g_beRisk[idx] = MathAbs(entry - sl)','gain < InpBE_R * risk'){
  if(!$ea.Contains($snippet)){throw "Missing risk management: $snippet"}
 }
+# Like live orders, a confirmed fill hides the ordering pane's P; a rejected order keeps it.
+$submit=[regex]::Match($view,'(?s)string ReplaySubmit\(.*?(?=void ReplayReadOrder)').Value
+$send=$submit.IndexOf('order.PositionOpen(')
+$rejected=$submit.IndexOf('return order.ResultRetcodeDescription();')
+$filled=$submit.IndexOf('ulong deal=')
+$manual=[IO.File]::ReadAllText("$root\ManualSend_MT5.mqh")
+if(!$plan.Contains('void Hide()') -or $send -lt 0 -or $rejected -lt $send -or $filled -lt $rejected -or
+   $submit.Substring(0,$send).Contains('Hide()') -or
+   !$submit.Substring($rejected,$filled-$rejected).Contains('planners[side].Hide();') -or
+   ([regex]::Matches($submit,'Hide\(\)')).Count -ne 1 -or
+   ![regex]::Match($manual,'(?s)void ManualSendFinish.*?PlanCancel\(\);').Success){
+ throw 'Replay must hide only the ordering pane after a fill'
+}
 Add-Type -TypeDefinition @"
 using System;
 public class ReplayExitTest {

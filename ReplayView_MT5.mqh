@@ -32,6 +32,7 @@ string ReplaySubmit(int side,int d,double expectedSL)
    if(!order.PositionOpen(s,buy?ORDER_TYPE_BUY:ORDER_TYPE_SELL,lots,px,sl,tp,"Replay P") ||
       (order.ResultRetcode()!=TRADE_RETCODE_DONE && order.ResultRetcode()!=TRADE_RETCODE_DONE_PARTIAL))
       return order.ResultRetcodeDescription();
+   planners[side].Hide();
    ulong deal=order.ResultDeal();
    if(deal && HistoryDealSelect(deal))
      {

@@ -154,6 +154,8 @@ public:
       return data;
      }
 
+   // A confirmed order consumes the plan, as PlanCancel() does for live orders.
+   void Hide() { shown=false; fit=false; }
    void NewEpoch()
      {
       epoch=(string)GetMicrosecondCount();
