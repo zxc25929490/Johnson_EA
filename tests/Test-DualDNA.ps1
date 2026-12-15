@@ -56,7 +56,44 @@ try {
     Assert-Route (!(Get-ReplayTarget $dir 'US30')) 'old layout accepted'
     $script:instance=$null
     Assert-Route (!(Get-ReplayTarget $dir 'US100.cash')) 'no tester but still accepted'
-    'PASS DualDNA aliases, reversed pair, running/paused, session isolation, TN1, P, live isolation and ACKs'
+    # Live route: its own button, never a fallback from or to the tester.
+    [IO.File]::WriteAllText("$pulses\live-US30.cash.pulse",'ready')
+    $lt=Get-LiveTarget $dir 'US30'
+    Assert-Route ($lt.Name -ceq 'US30.cash' -and $lt.Mode -eq 'live') 'live target not found'
+    Assert-Route ((Get-LiveTarget $dir 'US30.cash').Name -ceq 'US30.cash') 'live exact name'
+    Assert-Route (!(Get-LiveTarget $dir '..\US30.cash')) 'live invalid name'
+    $testerBefore=[IO.File]::ReadAllText("$dir\TN-US30.cash.txt")
+    $liveRow='rectangle|r2|1796000000|1796000060|49100|49102|49102'
+    $l=Send-LiveSnapshot $dir $lt 'CAPITALCOM:US30' @($liveRow)
+    $sent=[IO.File]::ReadAllLines("$live\TN-US30.cash.txt")
+    Assert-Route ($sent.Count -eq 6 -and $sent[1] -ceq 'US30.cash' -and $sent[2] -ceq $l.id -and $sent[4] -ceq $liveRow) 'bad live TN1 payload'
+    Assert-Route ($l.mode -eq 'live' -and $l.path -ceq (Join-Path $live 'TN-US30.cash.txt.ack') -and $l.symbol -ceq 'US30.cash') 'bad live batch'
+    Assert-Route ([IO.File]::ReadAllText("$dir\TN-US30.cash.txt") -ceq $testerBefore) 'live send touched the tester file'
+    Assert-Route (!(Test-Receipt $l)) 'live receipt fabricated'
+    [IO.File]::WriteAllText($l.path,"TN-ACK1|US30.cash|$($l.id)")
+    Assert-Route (Test-Receipt $l) 'live receipt not accepted'
+    $blocked=$false
+    try { Send-LiveSnapshot $dir $lt 'CAPITALCOM:NAS100' @($liveRow) } catch { $blocked=$_.Exception.Message -match '不符' }
+    Assert-Route $blocked 'live index mismatch accepted'
+    # A stale live pulse means no live EA: nothing is written, even with a tester running.
+    [IO.File]::SetLastWriteTimeUtc("$pulses\live-US100.cash.pulse",[datetime]::UtcNow.AddSeconds(-30))
+    $script:instance=@{Name='US100.cash';Started=[datetime]::UtcNow.AddMinutes(-2)}
+    Set-Fixture 'US100.cash' '12345-999'
+    [IO.File]::SetLastWriteTimeUtc("$pulses\live-US100.cash.pulse",[datetime]::UtcNow.AddSeconds(-30))
+    Assert-Route (!(Get-LiveTarget $dir 'NAS100')) 'stale live pulse accepted'
+    $blocked=$false
+    try { Send-LiveSnapshot $dir @{Name='US100.cash';Mode='live'} 'CAPITALCOM:NAS100' @($liveRow) } catch { $blocked=$true }
+    Assert-Route ($blocked -and !(Test-Path "$live\TN-US100.cash.txt")) 'sent to an offline live EA'
+    # The window wires each route to its own button; the tester button never reaches live.
+    $ui=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\DualDNA\DualDNA.ps1'))
+    $testerClick=[regex]::Match($ui,'(?s)\$send\.Add_Click\(\{.*?\n\}\)').Value
+    $liveClick=[regex]::Match($ui,'(?s)\$sendLive\.Add_Click\(\{.*?\n\}\)').Value
+    Assert-Route ($ui.Contains("Control Button '送到實盤'")) 'live button missing'
+    Assert-Route ($testerClick -and !$testerClick.Contains('Live')) 'tester button reaches live'
+    Assert-Route ($liveClick.Contains('Get-LiveTarget') -and $liveClick.Contains('Send-LiveSnapshot') -and !$liveClick.Contains('Get-ReplayTarget') -and !$liveClick.Contains('Send-ReplaySnapshot')) 'live button not on the live route'
+    Assert-Route ($ui.Contains('等待實盤 EA 回條 · $name · $($rows.Count) 個圖形') -and $ui.Contains('實盤 EA 已收到') -and $ui.Contains('回測 EA 已收到')) 'route statuses'
+    Assert-Route ($ui.Contains('$script:livePending')) 'live batches share the tester queue'
+    'PASS DualDNA aliases, reversed pair, running/paused, session isolation, TN1, P, live isolation, ACKs and the explicit live route'
 } finally {
     if([IO.Path]::GetDirectoryName($dir).TrimEnd('\') -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($dir) -match '^DualDNA-[0-9a-f]{32}$'){
         Remove-Item -LiteralPath $dir -Recurse -Force

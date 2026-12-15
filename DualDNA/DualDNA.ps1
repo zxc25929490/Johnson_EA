@@ -79,7 +79,7 @@ $form.AutoScaleDimensions=[Drawing.SizeF]::new(96,96)
 $form.AutoScaleMode='Dpi'
 $form.BackColor=[Drawing.Color]::FromArgb(29,30,33)
 $form.ForeColor=[Drawing.Color]::FromArgb(232,233,237)
-$form.ClientSize = [Drawing.Size]::new(740,422)
+$form.ClientSize = [Drawing.Size]::new(740,470)
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
 function Control($kind,$caption,$x,$y,$w,$h) {
@@ -98,9 +98,13 @@ $null = Control Label 'MT5 商品（含券商後綴）' 28 329 370 22
 $symbol = Control TextBox '' 28 357 280 29
 $send = Control Button '傳送' 522 350 190 40
 $route = Control Label '偵測接收端中' 323 360 192 26
+# Live has its own button and queue; neither route falls back to the other.
+$sendLive = Control Button '送到實盤' 522 400 190 40
+$liveRoute = Control Label '偵測實盤 EA 中' 323 410 192 26
 $status = Control Label '' 16 9 708 44
 
 $send.Primary=$true; $send.Enabled=$false
+$sendLive.Enabled=$false
 foreach($field in $tabs,$symbol){$field.BackColor=[Drawing.Color]::FromArgb(46,47,51);$field.ForeColor=[Drawing.Color]::WhiteSmoke}
 $tabs.FlatStyle='Flat'
 $symbol.BorderStyle='FixedSingle'
@@ -114,8 +118,9 @@ $status.TextAlign='MiddleCenter'
 $status.BackColor=[Drawing.Color]::Transparent
 $status.ForeColor=[Drawing.Color]::White
 $status.Font=[RelayFonts]::Face(12,$true)
-$form.Text='TradingNote · DNA 傳送台  |  雙圖回測 B/S'
+$form.Text='TradingNote · DNA 傳送台  |  雙圖回測 B/S · 實盤'
 $script:pending=@{}
+$script:livePending=@{}
 function Select-ReplayChart([string]$source){
     $script:selectedSource=$source
     $baseSymbol=($source -split ':')[-1]
@@ -172,6 +177,26 @@ $send.Add_Click({
         $status.Text=if($batch.mode -eq 'paused'){"$name 已暫存，恢復回測播放後等待 EA 回條。"}else{"等待回測 EA 回條 · $name · $($rows.Count) 個圖形"}
     } catch { $status.Text=$_.Exception.Message }
 })
+$sendLive.Add_Click({
+    try {
+        if(!$tabs.SelectedItem -or !$view.TvOnline){throw '請先選擇商品圖表。'}
+        $target=Get-LiveTarget $common $symbol.Text.Trim()
+        if(!$target){throw '找不到實盤 EA，請確認實盤圖表已載入 EA 並開啟 TV 圖形。'}
+        $name=$target.Name
+        if($script:livePending.ContainsKey($name)){throw "$name 正在等待實盤 EA 回條。"}
+        $chart=Read-Chart $tabs.SelectedItem
+        if($script:selectedSource -ne $chart.symbol){
+            Select-ReplayChart $chart.symbol
+            throw 'TradingView 商品已切換，請確認新商品後再傳送。'
+        }
+        $rows=@($chart.rows)
+        if(!$rows.Count -and [Windows.Forms.MessageBox]::Show("圖表沒有區域或部位，清除實盤 $name 先前匯入的圖形？",'空白圖表','YesNo') -ne 'Yes'){return}
+        $batch=Send-LiveSnapshot $common $target $chart.symbol $rows
+        $script:livePending[$name]=$batch
+        $sendLive.Enabled=$false
+        $status.Text="等待實盤 EA 回條 · $name · $($rows.Count) 個圖形"
+    } catch { $status.Text=$_.Exception.Message }
+})
 $poll=New-Object Windows.Forms.Timer
 $poll.Interval=350
 $poll.Add_Tick({
@@ -203,6 +228,21 @@ $poll.Add_Tick({
             $script:pending.Remove($name)
         }
     }
+    foreach($name in @($script:livePending.Keys)){
+        $batch=$script:livePending[$name]
+        if(Test-Receipt $batch){
+            $status.Text="✓ 實盤 EA 已收到 · $name"
+            $script:livePending.Remove($name)
+        }elseif(([datetime]::UtcNow-$batch.start).TotalSeconds -ge 15){
+            $status.Text="尚未收到實盤 EA 回條 · $name，請確認 EA 已開啟 TV 圖形後重送。"
+            $script:livePending.Remove($name)
+        }
+    }
+    $liveTarget=Get-LiveTarget $common $symbol.Text.Trim()
+    $liveWaiting=$liveTarget -and $script:livePending.ContainsKey($liveTarget.Name)
+    $sendLive.Enabled=$view.TvOnline -and $liveTarget -and !$liveWaiting
+    $sendLive.Text=if($liveWaiting){'等待實盤回條'}else{'送到實盤'}
+    $liveRoute.Text=if($liveTarget){"實盤 EA · $($liveTarget.Name)"}else{'實盤 EA 離線'}
     $waiting=$target -and $script:pending.ContainsKey($target.Name)
     $send.Enabled=$view.TvOnline -and $target -and !$waiting
     $send.Text=if($waiting){'等待 EA 回條'}elseif($target.Mode -eq 'paused'){'暫存至回測'}else{'傳送'}

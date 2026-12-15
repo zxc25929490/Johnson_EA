@@ -53,6 +53,29 @@ function Send-ReplaySnapshot($dir,$target,$source,$rows) {
     $id=Write-Snapshot $dir $name $rows
     return @{path=(Join-Path $dir "TN-$name.txt.ack");symbol=$name;id=$id;start=[datetime]::UtcNow;session=$current.Session;mode=$current.Mode}
 }
+# The live EA reads Common\Files\TradingNoteLive\TN-<symbol>.txt and beats live-<symbol>.pulse every few seconds.
+# Live is its own button: a missing tester never falls back to live, and a missing live EA never falls back to the tester.
+function Get-LiveTarget($dir,[string]$name) {
+    if($name -notmatch '^[a-zA-Z0-9_.#-]+$'){return}
+    $index=Get-ReplayIndex $name
+    $names=@($name)
+    if($index){$names=@("$index.cash",$name) | Select-Object -Unique}
+    foreach($targetName in $names) {
+        try { $pulse=[IO.File]::GetLastWriteTimeUtc((Join-Path $dir "TradingNoteStatus\live-$targetName.pulse")) }
+        catch [IO.IOException] { continue }
+        if(([datetime]::UtcNow-$pulse).TotalSeconds -lt 8){return @{Name=$targetName;Mode='live'}}
+    }
+}
+function Send-LiveSnapshot($dir,$target,$source,$rows) {
+    $current=Get-LiveTarget $dir $target.Name
+    if(!$current -or $target.Name -cne $current.Name){throw '實盤 EA 離線，請確認圖表已開啟並載入 EA。'}
+    $name=$current.Name
+    $index=Get-ReplayIndex (($source -split ':')[-1])
+    if($index -and $index -ne (Get-ReplayIndex $name)){throw '來源和目的商品不符，請重新選擇圖表。'}
+    $liveDir=Join-Path $dir 'TradingNoteLive'
+    $id=Write-Snapshot $liveDir $name $rows
+    return @{path=(Join-Path $liveDir "TN-$name.txt.ack");symbol=$name;id=$id;start=[datetime]::UtcNow;mode='live'}
+}
 function Write-Snapshot($dir,$name,$rows) {
     [IO.Directory]::CreateDirectory($dir) | Out-Null
     $id=[guid]::NewGuid().ToString()
