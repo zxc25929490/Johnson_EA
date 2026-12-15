@@ -53,8 +53,16 @@ Expect 'Included' ($ea.Contains('#include "PriceTape_MT5.mqh"'))
 $timer=[regex]::Match($ea,'(?s)void OnTimer\(\).*?\n  \}').Value
 Expect 'Runs on the timer' ($timer.Contains('TapeTick();'))
 Expect 'Live, plus tester runs that export TN7' ($tape.Contains('InpTape && ((!InpBacktestMode && !MQLInfoInteger(MQL_TESTER)) || TJContextOn())'))
-Expect 'Live backfill waits outside the session' ($tape.Contains('if(back>0 && session && !TJContextOn()) return;'))
-Expect 'Tester backfill covers a weekend only' ($tape.Contains('TJContextOn() ? 3 : MathMax(0,InpTapeBackfillDays)'))
+$liveTick=[regex]::Match($tape,'(?s)void TapeTick\(\).*?\n  \}').Value
+Expect 'Tester leaves the live loop before its throttle' ($liveTick.IndexOf('if(TJContextOn()) { TapeTesterTick(false); return; }') -ge 0 -and $liveTick.IndexOf('if(TJContextOn()) { TapeTesterTick(false); return; }') -lt $liveTick.IndexOf('GetTickCount()'))
+Expect 'Live loop is the original one' ($liveTick.Contains('for(int back=0;back<=MathMax(0,InpTapeBackfillDays);back++)') -and $liveTick.Contains('if(back>0 && session) return;') -and $liveTick.Contains('if(TapeWriteDay(key,dayET,_Symbol)) TapeMark(key);') -and !$liveTick.Contains('peer'))
+$testerTick=[regex]::Match($tape,'(?s)void TapeTesterTick\(bool atEnd\)\r?\n  \{.*?\n  \}').Value
+Expect 'Tester has no wall-clock throttle' ($testerTick -and !$testerTick.Contains('GetTickCount'))
+Expect 'Tester checks once per day stage' ($testerTick.Contains('if(!atEnd && stage==g_tapeStage) return;'))
+Expect 'Tester writes today after 16:01 or at the end of the run' ($testerTick.Contains('if(back==0 && hhmm<1601 && !atEnd) continue;'))
+Expect 'Tester covers both replay symbols' ($testerTick.Contains('ReplayPeerSymbol()'))
+$deinit=[regex]::Match($ea,'(?s)void OnDeinit\(const int reason\).*?\n  \}').Value
+Expect 'A run that ends early still writes the day in progress' ($deinit.IndexOf('if(tjEnabled) TapeTesterTick(true);') -ge 0 -and $deinit.IndexOf('if(tjEnabled) TapeTesterTick(true);') -lt $deinit.IndexOf('TJ_Deinit();'))
 $live=[regex]::Match($tape,'(?s)string TapePath\(\).*?\n  \}').Value
 Expect 'Live tape path unchanged' ($live.Contains('return "TradingNote_MT5_Tape_"+symbol+".tsv";') -and $live.Contains('string symbol=_Symbol;'))
 Expect 'Tester tape goes to the per-run context file' ($tape.Contains('TJContextOn() ? TJContextPath("tape",symbol) : TapePath()'))

@@ -438,6 +438,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
   {
+   if(tjEnabled) TapeTesterTick(true); // before TJ_Deinit: the context path needs the run id
    if(tjEnabled) TJ_Deinit();
    ReplayRestore();
    ReplayClear();

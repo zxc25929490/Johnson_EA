@@ -161,9 +161,11 @@ bool TapeWriteDay(int key,datetime midET,string symbol)
 
 // One day per call, newest first. Today after 16:01 ET; past days only outside 09:00-16:01 ET because the first
 // history download can block the chart for a while.
+void TapeTesterTick(bool atEnd);
 void TapeTick()
   {
    if(!TapeActive()) return;
+   if(TJContextOn()) { TapeTesterTick(false); return; }
    uint now=GetTickCount();
    if(g_tapeLastAt!=0 && now-g_tapeLastAt<3000) return;
    g_tapeLastAt=now;
@@ -174,27 +176,55 @@ void TapeTick()
    int hhmm=t.hour*100+t.min;
    bool session=hhmm>=900 && hhmm<1601;
    datetime midET=et-et%86400;
-   // A fast tester can pass 16:01 ET between two checks, so it looks back over a weekend.
-   int last=TJContextOn() ? 3 : MathMax(0,InpTapeBackfillDays);
-   string peer=TJContextOn() ? ReplayPeerSymbol() : "";
-   int symbols=peer=="" ? 1 : 2;
-   for(int back=0;back<=last;back++)
+   for(int back=0;back<=MathMax(0,InpTapeBackfillDays);back++)
      {
       datetime dayET=midET-back*86400;
       MqlDateTime d;
       TimeToStruct(dayET,d);
       if(d.day_of_week==0 || d.day_of_week==6) continue;
       int key=TapeKey(dayET);
+      if(TapeHas(key) || TapeFails(key,false)>=3) continue;
+      if(back==0 && hhmm<1601) continue;
+      if(back>0 && session) return;
+      if(TapeWriteDay(key,dayET,_Symbol)) TapeMark(key);
+      else TapeFails(key,true);
+      return;
+     }
+  }
+
+// Tester runs that export TN7: simulated days pass faster than any wall-clock throttle, so the check runs once per
+// day stage (before / after 16:01 ET) and writes every missing day and symbol in one pass. atEnd (OnDeinit) also
+// writes the day in progress, cut at the last tick, so a replay stopped before the close still has its tape.
+int g_tapeStage=0;
+void TapeTesterTick(bool atEnd)
+  {
+   if(!TapeActive()) return;
+   datetime et=SrvToET(TimeTradeServer());
+   MqlDateTime t;
+   TimeToStruct(et,t);
+   int hhmm=t.hour*100+t.min;
+   datetime midET=et-et%86400;
+   int stage=TapeKey(midET)*2+(hhmm>=1601 ? 1 : 0);
+   if(!atEnd && stage==g_tapeStage) return;
+   g_tapeStage=stage;
+   string peer=ReplayPeerSymbol();
+   int symbols=peer=="" ? 1 : 2;
+   // A week back covers weekends and holidays when the run starts or jumps.
+   for(int back=0;back<=7;back++)
+     {
+      datetime dayET=midET-back*86400;
+      MqlDateTime d;
+      TimeToStruct(dayET,d);
+      if(d.day_of_week==0 || d.day_of_week==6) continue;
+      if(back==0 && hhmm<1601 && !atEnd) continue;
+      int key=TapeKey(dayET);
       for(int s=0;s<symbols;s++)
         {
-         // Live records this chart only; a dual replay also records the right pane's symbol.
+         // A dual replay also records the right pane's symbol.
          int mark=key+s*100000000;
          if(TapeHas(mark) || TapeFails(mark,false)>=3) continue;
-         if(back==0 && hhmm<1601) continue;
-         if(back>0 && session && !TJContextOn()) return;
          if(TapeWriteDay(key,dayET,s==0 ? _Symbol : peer)) TapeMark(mark);
          else TapeFails(mark,true);
-         return;
         }
      }
   }
