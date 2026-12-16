@@ -24,7 +24,7 @@ $body=(Get-JournalSection 'string TJ_Header(' 'string TJ_Time(') +
       (Get-JournalSection 'string TJ_Row(' 'void TJ_Flush(') +
       (Get-JournalSection 'void TJ_Accrue(' 'void TJ_Start(') +
       (Get-JournalSection 'void TJ_Process(' 'void TJ_ReadDeal(')
-$body=[regex]::Replace($body,'(?m)^(string|void|bool) TJ_', 'static $1 TJ_')
+$body=[regex]::Replace($body,'(?m)^(string|void|bool|double) TJ_', 'static $1 TJ_')
 $body=[regex]::Replace($body,'"\s*\r?\n\s*"','" + "')
 $body=[regex]::Replace($body,'\(string\)([\w.]+)','$1.ToString()')
 $body=$body.Replace('MqlTick &quotes[]','MqlTick[] quotes').Replace(' &t,',' t,').Replace(' &d',' d').Replace(' &w',' w')

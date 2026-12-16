@@ -30,7 +30,7 @@ struct TJTrade
    ulong lastDeal;
    long pathThrough,maeAt,mfeAt;
    double unit,volume,entered,entryValue,exitValue,exited;
-   double profit,commission,swap,fee,riskMoney;
+   double profit,commission,swap,fee,riskMoney,riskUnits;
    double mae,mfe,spread,speed;
    int direction;
    bool scaled,partial,hasQuotes;
@@ -199,6 +199,7 @@ string TJ_Row(TJTrade &t,TJFill &d,string currency)
    double risk=t.first.sl>0?(entry-t.first.sl)*t.first.side/t.unit:0;
    double target=t.first.tp>0?(t.first.tp-entry)*t.first.side/t.unit:0;
    double net=t.profit+t.commission+t.swap+t.fee;
+   double riskMoney=TJ_RiskMoney(t.riskUnits,(t.exitValue-entry*t.exited)*t.first.side,t.profit,t.riskMoney);
    string quality=t.partial || !t.hasQuotes?"PARTIAL":(t.scaled?"SCALED":"TICKS");
    return "TN7\tMT5\t"+tjRun+"\t"+(string)t.first.position+"\t"+(string)t.first.ticket+"\t"+(string)d.ticket+"\t"+t.first.symbol+"\t"+
           (t.first.side>0?"BUY":"SELL")+"\t"+TJ_Num(t.entered)+"\t"+TJ_Time(t.first.msc)+"\t"+TJ_Time(d.msc)+"\t"+
@@ -208,10 +209,22 @@ string TJ_Row(TJTrade &t,TJFill &d,string currency)
           TJ_WindowFields(t.five)+"\t"+TJ_Num(t.mfe)+"\t"+TJ_Num(t.mae)+"\t"+TJ_Ratio(t.mfe,risk)+"\t"+TJ_Ratio(t.mae,risk)+"\t"+
           (t.mfeAt>0?TJ_Num((t.mfeAt-t.first.msc)/1000.0):"")+"\t"+(t.maeAt>0?TJ_Num((t.maeAt-t.first.msc)/1000.0):"")+"\t"+
           TJ_Num((d.msc-t.first.msc)/1000.0)+"\t"+TJ_Num(t.profit)+"\t"+TJ_Num(t.commission)+"\t"+TJ_Num(t.swap)+"\t"+TJ_Num(t.fee)+"\t"+
-          TJ_Num(net)+"\t"+currency+"\t"+d.reason+"\t"+TJ_Num(t.unit)+"\t"+quality+"\t"+tjMode+"\t"+TJ_Positive(t.riskMoney)+"\t"+
-          TJ_Ratio(net,t.riskMoney)+"\t"+TJ_WindowFields(t.second)+"\t"+TJ_WindowFields(t.thirty)+"\t"+t.exits+"\t"+
+          TJ_Num(net)+"\t"+currency+"\t"+d.reason+"\t"+TJ_Num(t.unit)+"\t"+quality+"\t"+tjMode+"\t"+TJ_Positive(riskMoney)+"\t"+
+          TJ_Ratio(net,riskMoney)+"\t"+TJ_WindowFields(t.second)+"\t"+TJ_WindowFields(t.thirty)+"\t"+t.exits+"\t"+
           TJ_Num(t.second.path)+"\t"+TJ_Num(t.five.path)+"\t"+TJ_Num(t.thirty.path)+"\t"+t.profile+"\t"+t.day+"\t"+TJ_Num(t.dayPct)+"\t"+
           t.local+"\t"+TJ_Num(t.localPct);
+  }
+
+// Risk in account money, read from the trade's own realized P/L (money per price unit per lot):
+// the .cash index shortcut in TN_MoneyForDistance assumes 1 per point, but some tester setups pay 100.
+// riskUnits = sum |entry fill - first SL| x lots; move = realized price move x lots, signed for the side.
+// Falls back to the estimate when the P/L is too small to read (cent rounding) or disagrees in sign.
+double TJ_RiskMoney(double riskUnits,double move,double gross,double fallback)
+  {
+   if(!(riskUnits>0)) return fallback;
+   if(!MathIsValidNumber(move) || !MathIsValidNumber(gross) || MathAbs(gross)<1.0 || MathAbs(move)<1e-9) return fallback;
+   double scale=gross/move;
+   return MathIsValidNumber(scale) && scale>0 ? riskUnits*scale : fallback;
   }
 
 void TJ_Flush()
@@ -288,7 +301,10 @@ void TJ_Add(TJTrade &t,TJFill &d)
    t.entered+=d.lots; t.volume+=d.lots;
    t.entryValue+=d.price*d.lots;
    if(t.first.sl>0 && (d.price-t.first.sl)*d.side>0)
+     {
       t.riskMoney+=TN_MoneyForDistance(d.symbol,d.lots,MathAbs(d.price-t.first.sl));
+      t.riskUnits+=MathAbs(d.price-t.first.sl)*d.lots;
+     }
   }
 
 void TJ_Exit(TJTrade &t,TJFill &d)

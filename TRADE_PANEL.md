@@ -1,4 +1,4 @@
-﻿# EA 9.41 / TradingNote MT5 Journal v6
+﻿# EA 9.42 / TradingNote MT5 Journal v6
 
 ## 鍵盤與規劃顯示
 
@@ -231,3 +231,9 @@ Experts 日誌記錄 [Mamba planner] 的 P-open / key-2 與每次鍵盤移動、
 - B／S 的 SL 和實盤 FILL_DISTANCE 一樣算：BUY = 送單時 Bid − D（等於成交價 − D − 點差），SELL = Bid + D + 點差；成交後依實際成交價重新對齊成「成交價 ∓（D + 送單時點差）」，TP 也依 R 倍數跟著對齊。沒開 P、或 P 畫成另一個方向時，D = InpManSL；InpManSL = 0 且沒 P 時照舊不設 SL。
 - 實盤（InpBacktestMode OFF）的條件與算法完全沒變：P 可用條件仍是固定資金風險或 TradingView 計畫；下單分支在實盤永遠走不到回測這段。
 - 新增 tests/Test-BacktestStops.ps1（17 項：直接執行正式的 BacktestStopLevels／SpreadOrderLevels；有 P、無 P、P 方向相反、InpManSL = 0、壞報價，以及只接在回測分支、固定手數、實盤條件不變）；全部 25 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 視覺回測實際按 B／S 驗證。
+
+## 9.42 回測／復盤紀錄的 R 以實際損益換算
+- 問題：TN7 的 initial_risk_money 對 .cash 指數一律用「點數 × 手數」當金額，等於假設 1 手每點 1 元。有的回測設定 1 手每點 100 元（例：US30 停損 47.75 點、虧 5,010 USD），R 就被算成 −104.92R，實際只有 −1.05R。
+- 修正：每筆交易用自己的實際損益換算每點金額（毛損益 ÷ 實際移動點數 ÷ 手數），初始風險金額 = 停損點數 × 手數 × 每點金額，net_r 依此計算。損益太小（不到 1 元，可能被四捨五入）、或方向對不上時，沿用原本的估算。
+- 只影響回測／復盤的 TN7 紀錄；實盤日誌（TN6）沒動。TradingNote 那邊同時修正：匯入與載入既有紀錄時用同樣方法重算，已存的錯誤 R 會自動更正。
+- 新增 tests/Test-JournalRisk.ps1（10 項：直接執行正式的 TJ_RiskMoney；每點 100、每點 1、損益太小、平盤出場、無停損、方向不符，以及接線）；全部 26 支測試通過。
