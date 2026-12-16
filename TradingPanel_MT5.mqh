@@ -6,7 +6,8 @@ input double InpPlanPipSize = 0.0; // 顯示用 pip 大小，0=指數 1.0 / 外�
 
 double g_planEntry=0, g_planSL=0, g_planRisk=0;
 bool g_tvPlanSession=false; // Explicit TradingView import in the visual tester.
-bool PlanAvailable() { return g_tvPlanSession || (!InpBacktestMode && InpFixedRisk); }
+// Live: fixed risk or a TradingView session. Backtest: P only sets the stop distance (fixed lots).
+bool PlanAvailable() { return g_tvPlanSession || InpBacktestMode || InpFixedRisk; }
 bool g_planMode=false, g_planBuy=true;
 CCanvas g_planZoneCanvas[4]; // BUY risk/reward, SELL risk/reward; genuine ARGB alpha
 double g_planTP[2]; bool g_planTPCustom[2];
@@ -396,9 +397,10 @@ string PlanCaption(string symbol,bool nas,bool buy,bool active,double entry,doub
    SpreadPreviewLevels(buy,entry,stop,spread,riskEntry,riskStop);
    bool valid=RiskLots(buy,riskEntry,riskStop,budget,lots,loss,why,symbol);
    if(valid) { double baseLots=lots; valid=DayScaleLots(baseLots,true,lots,why); }
+   if(InpBacktestMode) { lots=InpBacktestLots; valid=true; why=""; }
    ink=valid ? (active ? C'250,204,21' : clrWhite) : C'255,105,120';
    string text=(active ? "> " : "  ")+(buy ? "▲" : "▼")+StringFormat("  SL %.1f pips  |  ",MathAbs(entry-stop)/PlanPipSize(symbol,nas));
-   return text+(valid ? DoubleToString(lots,0)+" lots" : why);
+   return text+(valid ? DoubleToString(lots,InpBacktestMode ? 2 : 0)+" lots" : why);
   }
 
 void PlanRefresh()
@@ -554,7 +556,7 @@ bool PlanKey(int key,bool repeat)
    if(!PlanAvailable())
      {
       if(key!='P') return false;
-      if(!repeat) GuardMessage(InpBacktestMode ? "回測模式已停用 P" : "請先開啟固定資金風險才能使用 P",clrTomato);
+      if(!repeat) GuardMessage("請先開啟固定資金風險才能使用 P",clrTomato);
       return true;
      }
    if(key=='P')

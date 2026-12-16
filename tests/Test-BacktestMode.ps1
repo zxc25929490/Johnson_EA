@@ -11,7 +11,8 @@ foreach($call in $calls) {
  $prefix=$ea.Substring([Math]::Max(0,$call.Index-70),[Math]::Min(70,$call.Index))
  if($prefix -notmatch 'if\(TN_Enable && !InpBacktestMode\)\s*$'){throw "Ungated journal call: $($call.Value)"}
 }
-if(!$panel.Contains('return g_tvPlanSession || (!InpBacktestMode && InpFixedRisk);')){throw 'Unexpected planner availability'}
+# Backtest opens P for the stop distance only; live keeps fixed risk or a TradingView session (Test-BacktestStops.ps1).
+if(!$panel.Contains('return g_tvPlanSession || InpBacktestMode || InpFixedRisk;')){throw 'Unexpected planner availability'}
 foreach($name in @('PlanRefresh','PlanEvent','PlanKey','PlanOpen')) {
  $fn=[regex]::Match($panel,"(?s)(?:void|bool) $name\(.*?(?=\r?\n  \})").Value
  if(!$fn -or $fn -notmatch 'if\(!PlanAvailable\(\)'){throw "Planner route $name not disabled"}
@@ -24,4 +25,4 @@ foreach($required in @('bool fixedRisk=InpFixedRisk && !InpBacktestMode;',
  'MathAbs(lots/step-MathRound(lots/step))>1e-7', 'if(!GuardAllow(buy)) return;')) {
  if(!$manual.Contains($required)){throw "Missing trading mode behavior: $required"}
 }
-Write-Output 'PASS: mode defaults OFF; all 4 journal calls and planner entrypoints disabled in mode, saved P cannot reopen, fixed lot selection/validation and order guards remain.'
+Write-Output 'PASS: mode defaults OFF; all 4 journal calls gated in mode, planner entrypoints check availability, saved P cannot reopen, fixed lot selection/validation and order guards remain.'

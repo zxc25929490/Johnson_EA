@@ -6,6 +6,9 @@ if(!$body){throw 'Production SpreadOrderLevels not found'}
 $body=$body.Replace('bool SpreadOrderLevels(','public static bool SpreadOrderLevels(').Replace('void SpreadPreviewLevels(','public static void SpreadPreviewLevels(')
 $body=$body.Replace('double &sl','out double sl').Replace('double &tp','out double tp').Replace('double &stopOffset','out double stopOffset')
 $body=$body.Replace('double &riskEntry','out double riskEntry').Replace('double &riskStop','out double riskStop')
+# BacktestStopLevels (end of file) is tested in Test-BacktestStops.ps1; it only needs to compile here.
+$body=$body.Replace('bool BacktestStopLevels(','static bool BacktestStopLevels(').Replace('double &distance','out double distance').Replace(',sl,tp,stopOffset)',',out sl,out tp,out stopOffset)')
+if(!$body.Contains('static double MathAbs')){$body='static double MathAbs(double v){return Math.Abs(v);}'+"`n"+$body}
 $prefix=@'
 using System;
 public static class SpreadProbe {

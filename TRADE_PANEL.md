@@ -1,4 +1,4 @@
-﻿# EA 9.40 / TradingNote MT5 Journal v6
+﻿# EA 9.41 / TradingNote MT5 Journal v6
 
 ## 鍵盤與規劃顯示
 
@@ -18,7 +18,7 @@
 
 ## 9.35 開盤前規劃與成交停損
 
-- P 可以在開盤前 10 分鐘或更早使用。開盤前 5 分鐘是支撐壓力框的凍結時間。未收到有效 Bid／Ask 時，規劃可使用最近 K 棒收盤價作為備用。若連規劃框與 K 棒資料都未就緒，圖表會顯示原因。鍵盤操作和固定資金風險需開啟，回測模式需關閉。
+- P 可以在開盤前 10 分鐘或更早使用。開盤前 5 分鐘是支撐壓力框的凍結時間。未收到有效 Bid／Ask 時，規劃可使用最近 K 棒收盤價作為備用。若連規劃框與 K 棒資料都未就緒，圖表會顯示原因。鍵盤操作需開啟；實盤需開啟固定資金風險，回測模式下 P 只決定停損距離（見 9.41）。
 - 預設 `InpPlanSLMode=PLAN_SL_FILL_DISTANCE`。例如規劃多單 Entry 52,000、SL 51,950，B 會以 50 pips 的距離計算手數並送出帶保護 SL 的市價單。成交在 52,003 時，SL 會嘗試對齊至 51,953。空單依相同距離向上放置。成交均價若不在有效價格格點，SL 向成交價方向取整。
 - `PLAN_SL_ABSOLUTE` 使用規劃中的固定 SL 價格，依送單前報價計算手數。自訂 TP 仍使用使用者設定的價格。
 - 成交後對齊只作用於該筆新持倉的 SL。若券商因最低距離、凍結區或其他原因拒絕調整，圖表和 Experts 會顯示原因，已送出的保護 SL 仍有效。
@@ -225,3 +225,9 @@ Experts 日誌記錄 [Mamba planner] 的 P-open / key-2 與每次鍵盤移動、
 - 欄位：tape_version、symbol、day_et、start_srv、fine_seconds、coarse_step、total_seconds、digits、point、base、ticks、quality（complete／late_ticks／early_end／partial）、server、data。data 每格 `d,h,a,b`（點數）：Bid 低點相對上一格的變化、Bid 高−低、Ask 低−Bid 低、Ask 高−Bid 高；沒有 tick 的格子留空。
 - `InpTape` 預設開啟；回測模式與 Strategy Tester 不執行；不下單。
 - 新增 tests/Test-PriceTape.ps1（19 項：直接執行正式的 TapeBucket／TapeEncode；1 秒／5 秒分格邊界、編碼、無效與超出範圍的 tick、14 欄檔頭、計時器接線、只在即時盤、交易時段不補存）；全部 18 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 實際盤中驗證。
+
+## 9.41 回測模式：SL = P 距離（無 P 用 InpManSL）＋點差
+- 回測模式 ON 時可以開 P，但 P 只用來決定停損距離 D（Entry 到 SL）；手數仍是 InpBacktestLots，不做固定資金風險、LOW／MID 縮量。P 標籤顯示的就是這個固定手數。重新載入時仍不自動開 P。
+- B／S 的 SL 和實盤 FILL_DISTANCE 一樣算：BUY = 送單時 Bid − D（等於成交價 − D − 點差），SELL = Bid + D + 點差；成交後依實際成交價重新對齊成「成交價 ∓（D + 送單時點差）」，TP 也依 R 倍數跟著對齊。沒開 P、或 P 畫成另一個方向時，D = InpManSL；InpManSL = 0 且沒 P 時照舊不設 SL。
+- 實盤（InpBacktestMode OFF）的條件與算法完全沒變：P 可用條件仍是固定資金風險或 TradingView 計畫；下單分支在實盤永遠走不到回測這段。
+- 新增 tests/Test-BacktestStops.ps1（17 項：直接執行正式的 BacktestStopLevels／SpreadOrderLevels；有 P、無 P、P 方向相反、InpManSL = 0、壞報價，以及只接在回測分支、固定手數、實盤條件不變）；全部 25 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 視覺回測實際按 B／S 驗證。

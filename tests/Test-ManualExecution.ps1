@@ -135,5 +135,5 @@ $e=[FillProbe]::Run($false,105,0,3,85)
 if($e.status -ne 'tp_changed_before_adjustment' -or [FillProbe]::Attempts -ne $attempts){throw 'Trader TP edit overwritten'}
 $ea=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\MambaFx_SR_v9_EA.mq5'))
 $manual=[regex]::Match($ea,'(?s)void ManualOpen\(.*?(?=void ManualBreakeven)').Value
-if(!$manual.Contains('double rr=InpPTP ? InpTP3_R : InpManRR;') -or !$manual.Contains('ManualRiskTarget(buy,px,sl,rr,') -or !$manual.Contains('execution.targetRR=fixedRisk && rr>0 ? rr : 0;') -or ($manual -split 'ManualExecution execution;')[0] -match 'g_planTPCustom|PlanTarget\('){throw 'Live B/S must ignore custom planner TP'}
+if(!$manual.Contains('double rr=InpPTP ? InpTP3_R : InpManRR;') -or !$manual.Contains('ManualRiskTarget(buy,px,sl,rr,') -or !$manual.Contains('execution.targetRR=(fixedRisk || (InpBacktestMode && sl>0)) && rr>0 ? rr : 0;') -or ($manual -split 'ManualExecution execution;')[0] -match 'g_planTPCustom|PlanTarget\('){throw 'Live B/S must ignore custom planner TP'}
 'PASS: B/S ignores DNA and dragged targets, uses configured RR after slippage, protects later edits.'

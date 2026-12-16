@@ -5,7 +5,7 @@
 //| No automatic entries. Use on a 5-minute US30 / NAS100 chart.     |
 //+------------------------------------------------------------------+
 #property copyright   "MambaFx S/R v9 (MT5 port)"
-#property version     "9.40"
+#property version     "9.41"
 #property description "At the freeze time (default 06:25 Los Angeles) it looks back 24h, builds candidate zones from 15m (2-bar) and 5m (3-bar) swings,"
 #property description "scores them with a logistic model and draws the best 2 above / 2 below price. Manual keys B/S/E/C and Day State / Day Risk panel."
 #include <Trade\Trade.mqh>
@@ -38,7 +38,7 @@ input ENUM_PLAN_SL_MODE InpPlanSLMode = PLAN_SL_FILL_DISTANCE; // 規劃停損�
 input bool   InpSpreadStops = true; // SL/TP 以圖上 Bid 為準：多單不從 Ask 量，空單自動加點差
 
 input group "Backtest 回測模式"
-input bool InpBacktestMode = false; // ON：停用 P 與交易日記，使用下方固定手數（不套用 LOW/MID 比例）
+input bool InpBacktestMode = false; // ON：停用交易日記，P 只決定停損距離（無 P 用 InpManSL）＋點差，使用下方固定手數（不套用 LOW/MID 比例）
 input double InpBacktestLots = 1.0; // 回測模式每筆固定手數（須符合券商手數間距）
 
 input group "Day Size 日狀態下單比例（HIGH = 100%）"
@@ -814,7 +814,7 @@ void RefreshChartDrawings()
    PlanRefresh();
    ExtendList(g_all);
    ExtendList(g_prov);
-   Comment("Mamba v9.40 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
+   Comment("Mamba v9.41 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
    ChartRedraw();
   }
 //+------------------------------------------------------------------+
@@ -875,6 +875,16 @@ void ManualOpen(bool buy)
       if(!RiskLots(buy,px,sl,g_planRisk,lots,loss,why))
         { GuardMessage("未下單："+why,clrTomato); return; }
      }
+   else if(InpBacktestMode)
+     {
+      // Backtest only: stop = P distance (InpManSL without P) + spread at send, like live FILL_DISTANCE. Lots stay fixed.
+      double tick=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+      if(tick<=0) tick=_Point;
+      if(!BacktestStopLevels(buy,quote.bid,quote.ask,g_planMode ? g_planEntries[side] : 0,g_planMode ? g_planStops[side] : 0,
+                             InpManSL,tick,_Digits,planDistance,sl,stopOffset))
+        { GuardMessage("未下單：回測停損無效或現價已越過停損",clrTomato); return; }
+      follow=sl>0;
+     }
    else if(InpManSL>0)
       sl=TradePrice(buy ? px-InpManSL : px+InpManSL);
    double baseLots=lots;
@@ -913,7 +923,7 @@ void ManualOpen(bool buy)
    execution.planEntry=fixedRisk ? g_planEntries[side] : 0;
    execution.planSL=fixedRisk ? g_planStops[side] : 0;
    execution.planTP=fixedRisk ? PlanTarget(side) : 0; // Preview metadata only, never used to price the order.
-   execution.targetRR=fixedRisk && rr>0 ? rr : 0;
+   execution.targetRR=(fixedRisk || (InpBacktestMode && sl>0)) && rr>0 ? rr : 0;
    execution.bid=quote.bid; execution.ask=quote.ask; execution.reference=px;
    execution.requestedSL=sl; execution.requestedTP=tp; execution.lots=lots;
    execution.mode=follow ? "fill_distance" : (fixedRisk ? "fixed_plan_sl" : "manual_distance");
