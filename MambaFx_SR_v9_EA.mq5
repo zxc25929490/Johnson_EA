@@ -5,7 +5,7 @@
 //| No automatic entries. Use on a 5-minute US30 / NAS100 chart.     |
 //+------------------------------------------------------------------+
 #property copyright   "MambaFx S/R v9 (MT5 port)"
-#property version     "9.42"
+#property version     "9.43"
 #property description "At the freeze time (default 06:25 Los Angeles) it looks back 24h, builds candidate zones from 15m (2-bar) and 5m (3-bar) swings,"
 #property description "scores them with a logistic model and draws the best 2 above / 2 below price. Manual keys B/S/E/C and Day State / Day Risk panel."
 #include <Trade\Trade.mqh>
@@ -814,7 +814,7 @@ void RefreshChartDrawings()
    PlanRefresh();
    ExtendList(g_all);
    ExtendList(g_prov);
-   Comment("Mamba v9.42 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
+   Comment("Mamba v9.43 EA [build ", __DATETIME__, "] | boxes: ", ArraySize(g_all) + ArraySize(g_prov), " | frozen today: ", (g_doneDay == DayKey(g_tt[last]) ? "yes" : "no"), " | open: ", CountOpen());
    ChartRedraw();
   }
 //+------------------------------------------------------------------+
@@ -1490,6 +1490,7 @@ void ResetLateState()
    g_lastMsc=0; g_lastPx=0; g_lastDir=0; g_lastSpeed=EMPTY_VALUE;
    DayConfirmReset();
    g_dailyLockLosses = 0;
+   g_dailyLockTrades = 0;
    g_dailyLockDay = 0;
    g_bsDay = 0;
    g_tapeLoaded = false;

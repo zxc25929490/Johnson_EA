@@ -1,4 +1,4 @@
-﻿# EA 9.42 / TradingNote MT5 Journal v6
+﻿# EA 9.43 / TradingNote MT5 Journal v6
 
 ## 鍵盤與規劃顯示
 
@@ -231,6 +231,14 @@ Experts 日誌記錄 [Mamba planner] 的 P-open / key-2 與每次鍵盤移動、
 - B／S 的 SL 和實盤 FILL_DISTANCE 一樣算：BUY = 送單時 Bid − D（等於成交價 − D − 點差），SELL = Bid + D + 點差；成交後依實際成交價重新對齊成「成交價 ∓（D + 送單時點差）」，TP 也依 R 倍數跟著對齊。沒開 P、或 P 畫成另一個方向時，D = InpManSL；InpManSL = 0 且沒 P 時照舊不設 SL。
 - 實盤（InpBacktestMode OFF）的條件與算法完全沒變：P 可用條件仍是固定資金風險或 TradingView 計畫；下單分支在實盤永遠走不到回測這段。
 - 新增 tests/Test-BacktestStops.ps1（17 項：直接執行正式的 BacktestStopLevels／SpreadOrderLevels；有 P、無 P、P 方向相反、InpManSL = 0、壞報價，以及只接在回測分支、固定手數、實盤條件不變）；全部 25 支測試通過，MetaEditor 0 errors / 0 warnings。未在 MT5 視覺回測實際按 B／S 驗證。
+
+## 9.43 實盤每日風控鎖改成「下單一筆就鎖」
+- 原本：當天虧損 1 筆後，B / S 不再開新倉。
+- 現在：當天已開 1 筆（不論輸贏、不論商品、包含手機下的單）就鎖住，到券商伺服器換日才解除。依實盤 235 筆紀錄，每天只做第一筆比全部都做多約 14R，回撤也較小。
+- 新參數 InpDailyLockTrades（預設 1；0 = 不限筆數）。原本的 InpDailyLockLosses 保留但預設改為 0（不看虧損）；兩個都設時，任一個到上限就鎖。
+- 筆數每次下單前從帳戶成交紀錄重算，重開 MT5、重載 EA 或換圖表都不會歸零；讀不到紀錄時一樣擋單。
+- 只在實盤生效；回測模式（InpBacktestMode）不鎖。
+- tests/Test-DailyLock.ps1 增為 36 項（新增開倉筆數 8 項與預設值、接線檢查）。
 
 ## 9.42 回測／復盤紀錄的 R 以實際損益換算
 - 問題：TN7 的 initial_risk_money 對 .cash 指數一律用「點數 × 手數」當金額，等於假設 1 手每點 1 元。有的回測設定 1 手每點 100 元（例：US30 停損 47.75 點、虧 5,010 USD），R 就被算成 −104.92R，實際只有 −1.05R。
